@@ -1,0 +1,170 @@
+import Darwin
+import Foundation
+
+struct QuotaWindow: Codable, Equatable {
+    let usedPercent: Double
+    let windowDurationMins: Int?
+    let resetsAt: Date?
+
+    var remaining: Double { min(100, max(0, 100 - usedPercent)) }
+    var percent: Int { Int(remaining.rounded(.down)) }
+
+    var name: String {
+        switch windowDurationMins {
+        case 300: "5 小时额度"
+        case 10_080: "周额度"
+        default: "额度"
+        }
+    }
+}
+
+struct CodexQuota: Codable {
+    let windows: [QuotaWindow]
+
+    var remaining: Double { windows.map(\.remaining).min() ?? 0 }
+    var percent: Int { Int(remaining.rounded(.down)) }
+
+    private struct Limits: Decodable {
+        let primary: QuotaWindow?
+        let secondary: QuotaWindow?
+
+        var windows: [QuotaWindow] { [primary, secondary].compactMap { $0 } }
+    }
+
+    private struct Response: Decodable {
+        struct Result: Decodable {
+            let rateLimits: Limits?
+            let rateLimitsByLimitId: [String: Limits]?
+        }
+
+        let result: Result?
+    }
+
+    static func read() throws -> CodexQuota {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        let paths = [home.appendingPathComponent(".local/bin").path, "/opt/homebrew/bin",
+                     "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+        guard let executable = paths.map({ $0 + "/codex" }).first(where: {
+            FileManager.default.isExecutableFile(atPath: $0)
+        }) else {
+            throw QuotaError.cliMissing
+        }
+
+        let server = Process()
+        let input = Pipe()
+        let output = Pipe()
+        server.executableURL = URL(fileURLWithPath: executable)
+        server.arguments = ["app-server"]
+        server.currentDirectoryURL = home
+        server.standardInput = input
+        server.standardOutput = output
+        server.standardError = FileHandle.nullDevice
+        var environment = ["HOME": home.path, "PATH": paths.joined(separator: ":"),
+                           "CODEX_AUTH_MODE": "chatgpt"]
+        for key in ["USER", "LOGNAME", "TMPDIR", "CODEX_HOME"] {
+            environment[key] = ProcessInfo.processInfo.environment[key]
+        }
+        server.environment = environment
+
+        let writer = input.fileHandleForWriting
+        let reader = output.fileHandleForReading
+        try server.run()
+        defer {
+            try? writer.close()
+            try? reader.close()
+            if server.isRunning { server.terminate() }
+        }
+
+        let connection = RPCConnection(writer: writer, reader: reader)
+        try connection.send(["id": 0, "method": "initialize", "params": [
+            "clientInfo": ["name": "codex_quota_battery", "version": "1.0.0"]
+        ]])
+        let initialization = try connection.response(id: 0)
+        guard let handshake = try JSONSerialization.jsonObject(with: initialization) as? [String: Any],
+              handshake["result"] is [String: Any] else {
+            throw QuotaError.unavailable
+        }
+        try connection.send(["method": "initialized", "params": [String: String]()])
+        try connection.send(["id": 1, "method": "account/rateLimits/read", "params": [String: String]()])
+
+        let data = try connection.response(id: 1)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .secondsSince1970
+        let result = try decoder.decode(Response.self, from: data).result
+        let codex = result?.rateLimitsByLimitId?["codex"]?.windows ?? []
+        let windows = codex.isEmpty ? result?.rateLimits?.windows ?? [] : codex
+        guard !windows.isEmpty else { throw QuotaError.unavailable }
+        return CodexQuota(windows: windows)
+    }
+}
+
+struct QuotaSnapshot: Codable {
+    private static let failureLimit = 3
+
+    let quota: CodexQuota
+    let checkedAt: Date
+    private(set) var consecutiveFailures = 0
+
+    var displayableQuota: CodexQuota? {
+        consecutiveFailures < Self.failureLimit ? quota : nil
+    }
+
+    mutating func recordFailure() -> Bool {
+        guard consecutiveFailures < Self.failureLimit else { return false }
+        consecutiveFailures += 1
+        return true
+    }
+}
+
+enum QuotaError: Error {
+    case cliMissing
+    case unavailable
+}
+
+private final class RPCConnection {
+    private struct Message: Decodable { let id: Int? }
+
+    private let writer: FileHandle
+    private let reader: FileHandle
+    private let deadline = ProcessInfo.processInfo.systemUptime + 15
+    private var buffer = Data()
+
+    init(writer: FileHandle, reader: FileHandle) {
+        self.writer = writer
+        self.reader = reader
+    }
+
+    func send(_ message: [String: Any]) throws {
+        var data = try JSONSerialization.data(withJSONObject: message)
+        data.append(0x0a)
+        try writer.write(contentsOf: data)
+    }
+
+    func response(id: Int) throws -> Data {
+        let decoder = JSONDecoder()
+        var chunk = [UInt8](repeating: 0, count: 16_384)
+        while ProcessInfo.processInfo.systemUptime < deadline {
+            if let newline = buffer.firstIndex(of: 0x0a) {
+                let line = buffer.prefix(upTo: newline)
+                buffer.removeSubrange(...newline)
+                if let message = try? decoder.decode(Message.self, from: line), message.id == id {
+                    return line
+                }
+                continue
+            }
+
+            var descriptor = pollfd(fd: reader.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let timeout = max(0, deadline - ProcessInfo.processInfo.systemUptime)
+            let ready = poll(&descriptor, 1, Int32((timeout * 1_000).rounded(.up)))
+            if ready < 0 && errno == EINTR { continue }
+            guard ready > 0 else { throw QuotaError.unavailable }
+            // Read one available chunk. The server keeps stdout open between replies.
+            let count = Darwin.read(reader.fileDescriptor, &chunk, chunk.count)
+            if count < 0 && errno == EINTR { continue }
+            guard count > 0 else { throw QuotaError.unavailable }
+            buffer.append(chunk, count: count)
+            guard buffer.count <= 1_048_576 else { throw QuotaError.unavailable }
+        }
+        throw QuotaError.unavailable
+    }
+}
