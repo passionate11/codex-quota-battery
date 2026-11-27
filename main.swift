@@ -1,22 +1,43 @@
 import AppKit
 import Darwin
 
-final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-    private static let snapshotKey = "lastQuotaSnapshot"
+private enum QuotaSource: CaseIterable {
+    case codex
+    case antigravity
 
-    private let statusItem = NSStatusBar.system.statusItem(withLength: 40)
-    private let popover = NSPopover()
-    private let details = QuotaDetailsController()
-    private var timer: Timer?
-    private var dismissalMonitors: [Any] = []
-    private var snapshot = UserDefaults.standard.data(forKey: QuotaBattery.snapshotKey)
-        .flatMap { try? JSONDecoder().decode(QuotaSnapshot.self, from: $0) } {
-        didSet {
-            if let snapshot, let data = try? JSONEncoder().encode(snapshot) {
-                UserDefaults.standard.set(data, forKey: Self.snapshotKey)
-            }
+    var title: String {
+        switch self {
+        case .codex: "Codex"
+        case .antigravity: "Antigravity · Gemini"
         }
     }
+
+    var cacheKey: String {
+        switch self {
+        case .codex: "lastQuotaSnapshot"
+        case .antigravity: "lastAntigravityQuotaSnapshot"
+        }
+    }
+
+    var refreshInterval: TimeInterval { self == .codex ? 60 : 300 }
+
+    func read() throws -> QuotaReading {
+        switch self {
+        case .codex: try CodexQuota.read()
+        case .antigravity: try AntigravityQuota.read()
+        }
+    }
+}
+
+final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private let statusItem = NSStatusBar.system.statusItem(withLength: 116)
+    private let popover = NSPopover()
+    private let details = QuotaDetailsController()
+    private var timers: [Timer] = []
+    private var dismissalMonitors: [Any] = []
+    private var snapshots: [QuotaSource: QuotaSnapshot] = [:]
+    private var messages: [QuotaSource: String] = [:]
+    private var refreshing: Set<QuotaSource> = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let button = statusItem.button else { return }
@@ -31,61 +52,88 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.delegate = self
         popover.contentViewController = details
         details.refresh = { [weak self] in self?.refresh() }
-        let startupMessage = snapshot == nil ? "正在读取 Codex 额度…" : "暂时无法读取 Codex 额度"
-        showLastQuota(or: startupMessage)
 
+        for source in QuotaSource.allCases {
+            if let data = UserDefaults.standard.data(forKey: source.cacheKey),
+               let snapshot = try? JSONDecoder().decode(QuotaSnapshot.self, from: data) {
+                snapshots[source] = snapshot
+            }
+            messages[source] = cachedMessage(for: source) ?? "正在读取额度…"
+            let timer = Timer(timeInterval: source.refreshInterval, repeats: true) { [weak self] _ in
+                self?.refresh(source)
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            timers.append(timer)
+        }
+        show()
         refresh()
-        timer = Timer.scheduledTimer(timeInterval: 60, target: self,
-                                     selector: #selector(refresh), userInfo: nil, repeats: true)
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil
         )
     }
 
-    private func showLastQuota(or message: String) {
-        guard let snapshot, let quota = snapshot.displayableQuota else {
-            show(nil, message: message)
-            return
-        }
+    private func cachedMessage(for source: QuotaSource) -> String? {
+        guard let snapshot = snapshots[source], snapshot.displayableQuota != nil else { return nil }
         let checkedAt = snapshot.checkedAt.formatted(.dateTime.month().day().hour().minute())
-        show(quota, message: "上次成功查询于 \(checkedAt)")
+        return "上次成功查询于 \(checkedAt)"
     }
 
-    private func show(_ quota: CodexQuota?, message: String? = nil) {
-        if let contentSize = details.show(quota?.windows ?? [], message: message),
+    private func show() {
+        let sections = QuotaSource.allCases.map { source in
+            QuotaSection(title: source.title, windows: snapshots[source]?.displayableQuota?.windows ?? [],
+                         message: messages[source])
+        }
+        if let contentSize = details.show(sections),
            popover.contentSize != contentSize {
             popover.contentSize = contentSize
         }
         guard let button = statusItem.button else { return }
-        button.image = Self.statusImage(percent: quota?.percent)
-        let windows = quota?.windows.map { "\($0.name)剩余 \($0.percent)%" }.joined(separator: " · ")
-        let description = [windows, message].compactMap { $0 }.joined(separator: " · ")
+        let codex = snapshots[.codex]?.displayableQuota?.window(minutes: 10_080)
+        let gemini = snapshots[.antigravity]?.displayableQuota
+        button.image = Self.statusImage(codex: codex?.percent,
+                                        geminiFiveHour: gemini?.window(minutes: 300)?.percent,
+                                        geminiWeekly: gemini?.window(minutes: 10_080)?.percent)
+        let description = sections.map { section in
+            let windows = section.windows.map { "\($0.name)剩余 \($0.percent)%" }
+            return ([section.title] + windows + [section.message].compactMap { $0 }).joined(separator: " · ")
+        }.joined(separator: "\n")
         button.toolTip = description
-        button.setAccessibilityLabel([quota.map { "Codex 剩余 \($0.percent)%" }, message]
-            .compactMap { $0 }.joined(separator: " · "))
+        button.setAccessibilityLabel(description)
     }
 
-    @objc private func refresh() {
-        guard !details.isRefreshing else { return }
+    private func refresh() {
+        for source in QuotaSource.allCases { refresh(source) }
+    }
+
+    private func refresh(_ source: QuotaSource) {
+        guard refreshing.insert(source).inserted else { return }
         details.isRefreshing = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            let result = Result { try CodexQuota.read() }
+            let result = Result { try source.read() }
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                self.details.isRefreshing = false
+                self.refreshing.remove(source)
+                self.details.isRefreshing = !self.refreshing.isEmpty
                 switch result {
-                case .success(let quota):
-                    self.snapshot = QuotaSnapshot(quota: quota, checkedAt: Date())
-                    self.show(quota)
+                case .success(let reading):
+                    self.save(QuotaSnapshot(quota: reading, checkedAt: Date()), for: source)
+                    self.messages.removeValue(forKey: source)
                 case .failure(let error):
-                    if var snapshot = self.snapshot, snapshot.recordFailure() {
-                        self.snapshot = snapshot
+                    if var snapshot = self.snapshots[source], snapshot.recordFailure() {
+                        self.save(snapshot, for: source)
                     }
-                    let message = (error as? QuotaError) == .cliMissing
-                        ? "未找到本机 Codex CLI" : "暂时无法读取 Codex 额度"
-                    self.showLastQuota(or: message)
+                    self.messages[source] = self.cachedMessage(for: source)
+                        ?? ((error as? QuotaError) == .cliMissing ? "未找到本机 CLI" : "暂时无法读取额度")
                 }
+                self.show()
             }
+        }
+    }
+
+    private func save(_ snapshot: QuotaSnapshot, for source: QuotaSource) {
+        snapshots[source] = snapshot
+        if let data = try? JSONEncoder().encode(snapshot) {
+            UserDefaults.standard.set(data, forKey: source.cacheKey)
         }
     }
 
@@ -130,41 +178,59 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         dismissalMonitors.removeAll()
     }
 
-    private static func statusImage(percent: Int?) -> NSImage {
-        let reading = NSMutableAttributedString(string: percent.map { String($0) } ?? "--", attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold),
-            .foregroundColor: NSColor.black
-        ])
-        reading.append(NSAttributedString(string: "%", attributes: [
-            .font: NSFont.systemFont(ofSize: 9.5, weight: .medium),
-            .foregroundColor: NSColor.black.withAlphaComponent(0.84)
-        ]))
-
-        let image = NSImage(size: NSSize(width: 32, height: 19), flipped: false) { rect in
-            reading.draw(at: NSPoint(x: rect.midX - reading.size().width / 2, y: 4))
-
-            let track = NSRect(x: rect.midX - 12, y: 1.5, width: 24, height: 1.5)
-            let radius = track.height / 2
-            NSColor.black.withAlphaComponent(0.23).setFill()
-            NSBezierPath(roundedRect: track, xRadius: radius, yRadius: radius).fill()
-
-            if let percent, percent > 0 {
-                var fill = track
-                fill.size.width *= CGFloat(percent) / 100
-                NSColor.black.withAlphaComponent(0.86).setFill()
-                NSBezierPath(roundedRect: fill, xRadius: min(radius, fill.width / 2), yRadius: radius).fill()
-            }
+    private static func statusImage(codex: Int?, geminiFiveHour: Int?, geminiWeekly: Int?) -> NSImage {
+        let terminal = NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .semibold))
+        let image = NSImage(size: NSSize(width: 110, height: 22), flipped: false) { _ in
+            terminal?.draw(in: NSRect(x: 3, y: 4.5, width: 17, height: 13))
+            drawReading(codex, atX: 55, centerY: 11, size: 13)
+            drawAntigravityMark(atX: 64, y: 4)
+            drawReading(geminiFiveHour, atX: 108, centerY: 16.5, size: 9.7)
+            drawReading(geminiWeekly, atX: 108, centerY: 5.5, size: 9.7)
             return true
         }
         image.isTemplate = true
         return image
+    }
+
+    private static func drawReading(_ value: Int?, atX right: CGFloat, centerY: CGFloat, size: CGFloat) {
+        let reading = NSAttributedString(string: value.map { "\($0)%" } ?? "--%", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold),
+            .foregroundColor: NSColor.black.withAlphaComponent(value == nil ? 0.55 : 1)
+        ])
+        let bounds = reading.size()
+        reading.draw(at: NSPoint(x: right - bounds.width, y: centerY - bounds.height / 2))
+    }
+
+    private static func drawAntigravityMark(atX x: CGFloat, y: CGFloat) {
+        func point(_ dx: CGFloat, _ dy: CGFloat) -> NSPoint { NSPoint(x: x + dx, y: y + dy) }
+        let mark = NSBezierPath()
+        mark.move(to: point(0, 0))
+        mark.curve(to: point(8, 14), controlPoint1: point(3.6, 3.6), controlPoint2: point(3.2, 14))
+        mark.curve(to: point(16, 0), controlPoint1: point(12.8, 14), controlPoint2: point(12.4, 3.6))
+        mark.curve(to: point(8, 6.4), controlPoint1: point(12.4, 0), controlPoint2: point(11.6, 6.4))
+        mark.curve(to: point(0, 0), controlPoint1: point(4.4, 6.4), controlPoint2: point(3.6, 0))
+        mark.close()
+        NSColor.black.setFill()
+        mark.fill()
     }
 }
 
 // A stopped helper can close its pipe before the next request is written.
 signal(SIGPIPE, SIG_IGN)
 
-if CommandLine.arguments.dropFirst().contains("--check") {
+let arguments = CommandLine.arguments.dropFirst()
+if arguments.contains("--check-antigravity") {
+    do {
+        let quota = try AntigravityQuota.read()
+        for window in quota.windows {
+            print("\(window.name) \(window.percent)%")
+        }
+    } catch {
+        FileHandle.standardError.write(Data("无法读取 Antigravity Gemini 额度\n".utf8))
+        exit(1)
+    }
+} else if arguments.contains("--check") {
     do {
         let quota = try CodexQuota.read()
         print("\(quota.percent)%")

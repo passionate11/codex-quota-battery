@@ -7,7 +7,7 @@ struct QuotaWindow: Codable, Equatable {
     let resetsAt: Date?
 
     var remaining: Double { min(100, max(0, 100 - usedPercent)) }
-    var percent: Int { Int(remaining.rounded(.down)) }
+    var percent: Int { Int(remaining.rounded()) }
 
     var name: String {
         switch windowDurationMins {
@@ -18,12 +18,32 @@ struct QuotaWindow: Codable, Equatable {
     }
 }
 
-struct CodexQuota: Codable {
+struct QuotaReading: Codable {
     let windows: [QuotaWindow]
 
     var remaining: Double { windows.map(\.remaining).min() ?? 0 }
     var percent: Int { Int(remaining.rounded(.down)) }
 
+    func window(minutes: Int) -> QuotaWindow? {
+        windows.first { $0.windowDurationMins == minutes }
+    }
+}
+
+enum QuotaCLI {
+    static let home = FileManager.default.homeDirectoryForCurrentUser
+    static let paths = [home.appendingPathComponent(".local/bin").path, "/opt/homebrew/bin",
+                        "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+
+    static func executable(named name: String) throws -> URL {
+        for path in paths {
+            let executable = URL(fileURLWithPath: path).appendingPathComponent(name)
+            if FileManager.default.isExecutableFile(atPath: executable.path) { return executable }
+        }
+        throw QuotaError.cliMissing
+    }
+}
+
+enum CodexQuota {
     private struct Limits: Decodable {
         let primary: QuotaWindow?
         let secondary: QuotaWindow?
@@ -40,26 +60,17 @@ struct CodexQuota: Codable {
         let result: Result?
     }
 
-    static func read() throws -> CodexQuota {
-        let home = FileManager.default.homeDirectoryForCurrentUser
-        let paths = [home.appendingPathComponent(".local/bin").path, "/opt/homebrew/bin",
-                     "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
-        guard let executable = paths.map({ $0 + "/codex" }).first(where: {
-            FileManager.default.isExecutableFile(atPath: $0)
-        }) else {
-            throw QuotaError.cliMissing
-        }
-
+    static func read() throws -> QuotaReading {
         let server = Process()
         let input = Pipe()
         let output = Pipe()
-        server.executableURL = URL(fileURLWithPath: executable)
+        server.executableURL = try QuotaCLI.executable(named: "codex")
         server.arguments = ["app-server"]
-        server.currentDirectoryURL = home
+        server.currentDirectoryURL = QuotaCLI.home
         server.standardInput = input
         server.standardOutput = output
         server.standardError = FileHandle.nullDevice
-        var environment = ["HOME": home.path, "PATH": paths.joined(separator: ":"),
+        var environment = ["HOME": QuotaCLI.home.path, "PATH": QuotaCLI.paths.joined(separator: ":"),
                            "CODEX_AUTH_MODE": "chatgpt"]
         for key in ["USER", "LOGNAME", "TMPDIR", "CODEX_HOME"] {
             environment[key] = ProcessInfo.processInfo.environment[key]
@@ -94,18 +105,18 @@ struct CodexQuota: Codable {
         let codex = result?.rateLimitsByLimitId?["codex"]?.windows ?? []
         let windows = codex.isEmpty ? result?.rateLimits?.windows ?? [] : codex
         guard !windows.isEmpty else { throw QuotaError.unavailable }
-        return CodexQuota(windows: windows)
+        return QuotaReading(windows: windows)
     }
 }
 
 struct QuotaSnapshot: Codable {
     private static let failureLimit = 3
 
-    let quota: CodexQuota
+    let quota: QuotaReading
     let checkedAt: Date
     private(set) var consecutiveFailures = 0
 
-    var displayableQuota: CodexQuota? {
+    var displayableQuota: QuotaReading? {
         consecutiveFailures < Self.failureLimit ? quota : nil
     }
 

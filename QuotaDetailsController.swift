@@ -1,5 +1,11 @@
 import AppKit
 
+struct QuotaSection: Equatable {
+    let title: String
+    let windows: [QuotaWindow]
+    let message: String?
+}
+
 final class QuotaDetailsController: NSViewController {
     var refresh: (() -> Void)?
     var isRefreshing = false {
@@ -19,15 +25,14 @@ final class QuotaDetailsController: NSViewController {
     private let body = FlippedView()
     private let refreshButton = NSButton()
     private let refreshIndicator = NSProgressIndicator()
-    private var displayedWindows: [QuotaWindow] = []
-    private var statusMessage: String?
+    private var displayedSections: [QuotaSection] = []
     private var countdowns: [(resetsAt: Date?, label: NSTextField)] = []
     private var timer: Timer?
 
     override func loadView() {
         view = FlippedView()
 
-        let title = label("Codex 额度", frame: NSRect(x: margin, y: 15, width: 190, height: 22),
+        let title = label("剩余额度", frame: NSRect(x: margin, y: 15, width: 190, height: 22),
                           font: .systemFont(ofSize: 15, weight: .semibold))
         view.addSubview(title)
 
@@ -54,32 +59,41 @@ final class QuotaDetailsController: NSViewController {
         view.addSubview(body)
     }
 
-    func show(_ windows: [QuotaWindow], message: String?) -> NSSize? {
-        guard windows != displayedWindows || message != statusMessage else { return nil }
-        displayedWindows = windows
-        statusMessage = message
+    func show(_ sections: [QuotaSection]) -> NSSize? {
+        guard sections != displayedSections else { return nil }
+        displayedSections = sections
         _ = view
         let contentWidth = width - 2 * margin
         let rowHeight: CGFloat = 61
-        let rowGap: CGFloat = 13
-        let rowsHeight = windows.isEmpty ? 0 : (rowHeight + rowGap) * CGFloat(windows.count) - rowGap
-        let bodyHeight = rowsHeight + (message == nil ? 0 : 25)
-        body.frame = NSRect(x: margin, y: 47, width: contentWidth, height: bodyHeight)
         body.subviews = []
         countdowns.removeAll(keepingCapacity: true)
-
-        for (index, window) in windows.enumerated() {
-            let frame = NSRect(x: 0, y: CGFloat(index) * (rowHeight + rowGap),
-                               width: contentWidth, height: rowHeight)
-            addRow(for: window, frame: frame)
+        var y: CGFloat = 0
+        for (index, section) in sections.enumerated() {
+            if index > 0 {
+                let divider = NSBox(frame: NSRect(x: 0, y: y + 4, width: contentWidth, height: 1))
+                divider.boxType = .separator
+                body.addSubview(divider)
+                y += 15
+            }
+            let header = label(section.title, frame: NSRect(x: 0, y: y, width: contentWidth, height: 19),
+                               font: .systemFont(ofSize: 12, weight: .semibold))
+            header.textColor = .secondaryLabelColor
+            body.addSubview(header)
+            y += 21
+            for window in section.windows {
+                addRow(for: window, frame: NSRect(x: 0, y: y, width: contentWidth, height: rowHeight))
+                y += rowHeight + 5
+            }
+            if let message = section.message {
+                let status = label(message, frame: NSRect(x: 0, y: y, width: contentWidth, height: 20),
+                                   font: .systemFont(ofSize: section.windows.isEmpty ? 13 : 11))
+                status.textColor = .secondaryLabelColor
+                body.addSubview(status)
+                y += 21
+            }
         }
-        if let message {
-            let status = label(message, frame: NSRect(x: 0, y: rowsHeight + 5, width: contentWidth, height: 19),
-                               font: .systemFont(ofSize: windows.isEmpty ? 13 : 11))
-            status.textColor = .secondaryLabelColor
-            body.addSubview(status)
-        }
 
+        body.frame = NSRect(x: margin, y: 45, width: contentWidth, height: y)
         updateCountdowns()
         return NSSize(width: width, height: body.frame.maxY + margin)
     }
