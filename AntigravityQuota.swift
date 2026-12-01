@@ -2,6 +2,32 @@ import Darwin
 import Foundation
 
 enum AntigravityQuota {
+    static let statusLineDirectory: URL = QuotaCLI.home
+        .appendingPathComponent("Library/Application Support/local.codex-quota-battery", isDirectory: true)
+    static let statusLineFile: URL = statusLineDirectory
+        .appendingPathComponent("antigravity-statusline.json")
+
+    private static let geminiBuckets: [(id: String, minutes: Int)] = [
+        ("gemini-5h", 300),
+        ("gemini-weekly", 10_080)
+    ]
+
+    struct StatusLineReading: Equatable {
+        let quota: QuotaReading
+        let updatedAt: Date
+    }
+
+    private struct StatusLinePayload: Decodable {
+        struct Bucket: Decodable {
+            let remainingFraction: Double?
+            let resetTime: String?
+            let disabled: Bool?
+        }
+
+        let quota: [String: Bucket]?
+        let updatedAt: String?
+    }
+
     private struct UsageReport: Decodable {
         struct Command: Decodable {
             struct Usage: Decodable {
@@ -24,6 +50,27 @@ enum AntigravityQuota {
 
         let status: String
         let command: Command?
+    }
+
+    static func readStatusLineCache() -> StatusLineReading? {
+        guard let data = try? Data(contentsOf: statusLineFile) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        guard let payload = try? decoder.decode(StatusLinePayload.self, from: data),
+              let quota = payload.quota else { return nil }
+        let windows = geminiBuckets.compactMap { id, minutes -> QuotaWindow? in
+            guard let bucket = quota[id], bucket.disabled != true,
+                  let fraction = bucket.remainingFraction, fraction.isFinite, (0...1).contains(fraction)
+            else { return nil }
+            return QuotaWindow(usedPercent: (1 - fraction) * 100,
+                               windowDurationMins: minutes, resetsAt: resetDate(bucket.resetTime))
+        }
+        guard !windows.isEmpty else { return nil }
+        let attributes = try? FileManager.default.attributesOfItem(atPath: statusLineFile.path)
+        let updatedAt = resetDate(payload.updatedAt)
+            ?? (attributes?[.modificationDate] as? Date)
+            ?? Date()
+        return StatusLineReading(quota: QuotaReading(windows: windows), updatedAt: updatedAt)
     }
 
     static func read() throws -> QuotaReading {
@@ -86,7 +133,7 @@ enum AntigravityQuota {
         guard report.status == "SUCCESS", let command = report.command, command.name == "usage",
               let data = command.data else { throw QuotaError.unavailable }
         let buckets = data.groups.flatMap(\.buckets)
-        let windows = [("gemini-5h", 300), ("gemini-weekly", 10_080)].compactMap { id, minutes -> QuotaWindow? in
+        let windows = geminiBuckets.compactMap { id, minutes -> QuotaWindow? in
             guard let bucket = buckets.first(where: { $0.id == id }),
                   let fraction = bucket.remainingFraction, fraction.isFinite, (0...1).contains(fraction)
             else { return nil }
@@ -123,5 +170,66 @@ enum AntigravityQuota {
             output.append(chunk, count: count)
         }
         throw QuotaError.unavailable
+    }
+}
+
+final class AntigravityStatusLineWatcher {
+    private let queue = DispatchQueue(label: "local.codex-quota-battery.antigravity-watcher", qos: .utility)
+    private let onUpdate: (AntigravityQuota.StatusLineReading) -> Void
+    private var source: DispatchSourceFileSystemObject?
+    private var pendingCheck: DispatchWorkItem?
+    private var lastReading: AntigravityQuota.StatusLineReading?
+
+    init(onUpdate: @escaping (AntigravityQuota.StatusLineReading) -> Void) {
+        self.onUpdate = onUpdate
+        startWatching()
+    }
+
+    deinit {
+        pendingCheck?.cancel()
+        source?.cancel()
+    }
+
+    func checkNow() {
+        queue.async { [weak self] in
+            self?.emitIfChanged()
+        }
+    }
+
+    private func startWatching() {
+        let directory = AntigravityQuota.statusLineDirectory
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let fd = open(directory.path, O_EVTONLY)
+        guard fd >= 0 else { return }
+
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .extend, .attrib],
+            queue: queue
+        )
+        source.setEventHandler { [weak self] in
+            self?.scheduleCheck()
+        }
+        source.setCancelHandler {
+            close(fd)
+        }
+        self.source = source
+        source.resume()
+    }
+
+    private func scheduleCheck() {
+        pendingCheck?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.emitIfChanged()
+        }
+        pendingCheck = work
+        queue.asyncAfter(deadline: .now() + .milliseconds(150), execute: work)
+    }
+
+    private func emitIfChanged() {
+        guard let reading = AntigravityQuota.readStatusLineCache(),
+              reading != lastReading else { return }
+        lastReading = reading
+        onUpdate(reading)
     }
 }

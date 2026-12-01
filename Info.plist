@@ -6,8 +6,10 @@
     <string>CodexQuotaBattery</string>
     <key>CFBundleIdentifier</key>
     <string>local.codex-quota-battery</string>
+    <key>CFBundleDisplayName</key>
+    <string>Quota Battery</string>
     <key>CFBundleName</key>
-    <string>Codex Quota Battery</string>
+    <string>Quota Battery</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

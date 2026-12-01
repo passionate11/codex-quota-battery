@@ -1,4 +1,5 @@
 import AppKit
+import CoreGraphics
 import Darwin
 
 private enum QuotaSource: CaseIterable {
@@ -19,8 +20,6 @@ private enum QuotaSource: CaseIterable {
         }
     }
 
-    var refreshInterval: TimeInterval { self == .codex ? 60 : 300 }
-
     func read() throws -> QuotaReading {
         switch self {
         case .codex: try CodexQuota.read()
@@ -30,14 +29,19 @@ private enum QuotaSource: CaseIterable {
 }
 
 final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-    private let statusItem = NSStatusBar.system.statusItem(withLength: 116)
+    private static let codexPollInterval: TimeInterval = 180
+    private static let maximumInputIdleTime: TimeInterval = 180
+
+    private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
     private let details = QuotaDetailsController()
-    private var timers: [Timer] = []
+    private var antigravityWatcher: AntigravityStatusLineWatcher?
     private var dismissalMonitors: [Any] = []
     private var snapshots: [QuotaSource: QuotaSnapshot] = [:]
     private var messages: [QuotaSource: String] = [:]
     private var refreshing: Set<QuotaSource> = []
+    private var codexPollTimer: Timer?
+    private var lastCodexQuery: TimeInterval?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let button = statusItem.button else { return }
@@ -51,22 +55,26 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.animates = false
         popover.delegate = self
         popover.contentViewController = details
-        details.refresh = { [weak self] in self?.refresh() }
+        details.refresh = { [weak self] in self?.refreshManually() }
 
         for source in QuotaSource.allCases {
             if let data = UserDefaults.standard.data(forKey: source.cacheKey),
                let snapshot = try? JSONDecoder().decode(QuotaSnapshot.self, from: data) {
                 snapshots[source] = snapshot
             }
-            messages[source] = cachedMessage(for: source) ?? "正在读取额度…"
-            let timer = Timer(timeInterval: source.refreshInterval, repeats: true) { [weak self] _ in
-                self?.refresh(source)
-            }
-            RunLoop.main.add(timer, forMode: .common)
-            timers.append(timer)
+            let initialMessage = source == .codex ? "活跃时自动刷新" : "等待 agy 同步，或点击刷新"
+            messages[source] = cachedMessage(for: source) ?? initialMessage
+        }
+        if let cached = AntigravityQuota.readStatusLineCache() {
+            applyAntigravityStatusLine(cached, render: false)
         }
         show()
-        refresh()
+        antigravityWatcher = AntigravityStatusLineWatcher { [weak self] reading in
+            DispatchQueue.main.async { [weak self] in
+                self?.applyAntigravityStatusLine(reading)
+            }
+        }
+        pollCodexWhenActive()
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil
         )
@@ -75,7 +83,41 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private func cachedMessage(for source: QuotaSource) -> String? {
         guard let snapshot = snapshots[source], snapshot.displayableQuota != nil else { return nil }
         let checkedAt = snapshot.checkedAt.formatted(.dateTime.month().day().hour().minute())
+        if source == .antigravity {
+            return snapshot.passive == true ? "agy 自动同步于 \(checkedAt)" : "手动查询于 \(checkedAt)"
+        }
         return "上次成功查询于 \(checkedAt)"
+    }
+
+    private func applyAntigravityStatusLine(_ reading: AntigravityQuota.StatusLineReading, render: Bool = true) {
+        if let existing = snapshots[.antigravity],
+           existing.displayableQuota != nil,
+           reading.updatedAt <= existing.checkedAt {
+            return
+        }
+        let merged = mergePartialAntigravityWindows(reading.quota, updatedAt: reading.updatedAt)
+        save(QuotaSnapshot(quota: merged, checkedAt: reading.updatedAt, passive: true), for: .antigravity)
+        messages[.antigravity] = cachedMessage(for: .antigravity)
+        if render { show() }
+    }
+
+    private func mergePartialAntigravityWindows(_ incoming: QuotaReading, updatedAt: Date) -> QuotaReading {
+        guard incoming.windows.count < 2,
+              let existing = snapshots[.antigravity],
+              let previous = existing.displayableQuota else {
+            return incoming
+        }
+        var byDuration: [Int: QuotaWindow] = [:]
+        for window in previous.windows {
+            guard let minutes = window.windowDurationMins else { continue }
+            let notExpired = window.resetsAt.map { $0 > updatedAt } ?? true
+            if notExpired { byDuration[minutes] = window }
+        }
+        for window in incoming.windows {
+            if let minutes = window.windowDurationMins { byDuration[minutes] = window }
+        }
+        let ordered = [300, 10_080].compactMap { byDuration[$0] }
+        return ordered.isEmpty ? incoming : QuotaReading(windows: ordered)
     }
 
     private func show() {
@@ -101,12 +143,41 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         button.setAccessibilityLabel(description)
     }
 
-    private func refresh() {
+    private func refreshManually() {
         for source in QuotaSource.allCases { refresh(source) }
+    }
+
+    private func pollCodexWhenActive() {
+        let now = ProcessInfo.processInfo.systemUptime
+        let remainingDelay = lastCodexQuery.map { Self.codexPollInterval - (now - $0) } ?? 0
+        if remainingDelay <= 0 && Self.hasRecentLocalInput() {
+            refresh(.codex)
+        }
+
+        codexPollTimer?.invalidate()
+        let delay = remainingDelay > 0 ? remainingDelay : Self.codexPollInterval
+        let timer = Timer(timeInterval: delay, repeats: false) { [weak self] _ in
+            self?.pollCodexWhenActive()
+        }
+        codexPollTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
+    private static func hasRecentLocalInput() -> Bool {
+        guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
+              session["kCGSSessionOnConsoleKey"] as? Bool == true,
+              session["kCGSessionLoginDoneKey"] as? Bool == true,
+              session["CGSSessionScreenIsLocked"] as? Bool != true,
+              CGDisplayIsAsleep(CGMainDisplayID()) == 0,
+              let anyInput = CGEventType(rawValue: UInt32.max) else { return false }
+
+        let idleTime = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: anyInput)
+        return idleTime >= 0 && idleTime < maximumInputIdleTime
     }
 
     private func refresh(_ source: QuotaSource) {
         guard refreshing.insert(source).inserted else { return }
+        if source == .codex { lastCodexQuery = ProcessInfo.processInfo.systemUptime }
         details.isRefreshing = true
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let result = Result { try source.read() }
@@ -116,8 +187,9 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self.details.isRefreshing = !self.refreshing.isEmpty
                 switch result {
                 case .success(let reading):
-                    self.save(QuotaSnapshot(quota: reading, checkedAt: Date()), for: source)
-                    self.messages.removeValue(forKey: source)
+                    let passive: Bool? = source == .antigravity ? false : nil
+                    self.save(QuotaSnapshot(quota: reading, checkedAt: Date(), passive: passive), for: source)
+                    self.messages[source] = source == .antigravity ? self.cachedMessage(for: source) : nil
                 case .failure(let error):
                     if var snapshot = self.snapshots[source], snapshot.recordFailure() {
                         self.save(snapshot, for: source)
@@ -138,7 +210,8 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func didWake(_ notification: Notification) {
-        refresh()
+        pollCodexWhenActive()
+        antigravityWatcher?.checkNow()
     }
 
     @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
@@ -152,13 +225,15 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         popover.performClose(sender)
         let menu = NSMenu()
-        let quit = NSMenuItem(title: "退出 Codex Quota Battery", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
+        let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Quota Battery"
+        let quit = NSMenuItem(title: "退出 \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
         menu.addItem(quit)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: sender.bounds.maxY), in: sender)
     }
 
     func popoverWillShow(_ notification: Notification) {
+        antigravityWatcher?.checkNow()
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         let outsideApp = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
             self?.popover.performClose(nil)
@@ -181,23 +256,40 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private static func statusImage(codex: Int?, geminiFiveHour: Int?, geminiWeekly: Int?) -> NSImage {
         let terminal = NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 14, weight: .semibold))
-        let image = NSImage(size: NSSize(width: 110, height: 22), flipped: false) { _ in
-            terminal?.draw(in: NSRect(x: 3, y: 4.5, width: 17, height: 13))
-            drawReading(codex, atX: 55, centerY: 11, size: 13)
-            drawAntigravityMark(atX: 64, y: 4)
-            drawReading(geminiFiveHour, atX: 108, centerY: 16.5, size: 9.7)
-            drawReading(geminiWeekly, atX: 108, centerY: 5.5, size: 9.7)
+        let codexReading = reading(codex, size: 13)
+        let fiveHourReading = reading(geminiFiveHour, size: 9.7)
+        let weeklyReading = reading(geminiWeekly, size: 9.7)
+
+        let inset: CGFloat = 2
+        let iconGap: CGFloat = 5
+        let groupGap: CGFloat = 10
+        let terminalWidth: CGFloat = 17
+        let antigravityWidth: CGFloat = 16
+        let codexRight = inset + terminalWidth + iconGap + ceil(codexReading.size().width)
+        let antigravityX = codexRight + groupGap
+        let geminiWidth = ceil(max(fiveHourReading.size().width, weeklyReading.size().width))
+        let geminiRight = antigravityX + antigravityWidth + iconGap + geminiWidth
+
+        let image = NSImage(size: NSSize(width: geminiRight + inset, height: 22), flipped: false) { _ in
+            terminal?.draw(in: NSRect(x: inset, y: 4.5, width: terminalWidth, height: 13))
+            drawReading(codexReading, right: codexRight, centerY: 11)
+            drawAntigravityMark(atX: antigravityX, y: 4)
+            drawReading(fiveHourReading, right: geminiRight, centerY: 16.5)
+            drawReading(weeklyReading, right: geminiRight, centerY: 5.5)
             return true
         }
         image.isTemplate = true
         return image
     }
 
-    private static func drawReading(_ value: Int?, atX right: CGFloat, centerY: CGFloat, size: CGFloat) {
-        let reading = NSAttributedString(string: value.map { "\($0)%" } ?? "--%", attributes: [
+    private static func reading(_ value: Int?, size: CGFloat) -> NSAttributedString {
+        NSAttributedString(string: value.map { "\($0)%" } ?? "--%", attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .semibold),
             .foregroundColor: NSColor.black.withAlphaComponent(value == nil ? 0.55 : 1)
         ])
+    }
+
+    private static func drawReading(_ reading: NSAttributedString, right: CGFloat, centerY: CGFloat) {
         let bounds = reading.size()
         reading.draw(at: NSPoint(x: right - bounds.width, y: centerY - bounds.height / 2))
     }
@@ -220,7 +312,16 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 signal(SIGPIPE, SIG_IGN)
 
 let arguments = CommandLine.arguments.dropFirst()
-if arguments.contains("--check-antigravity") {
+if arguments.contains("--check-antigravity-cache") {
+    if let reading = AntigravityQuota.readStatusLineCache() {
+        for window in reading.quota.windows {
+            print("\(window.name) \(window.percent)%")
+        }
+    } else {
+        FileHandle.standardError.write(Data("未找到有效的 Antigravity statusLine 缓存\n".utf8))
+        exit(1)
+    }
+} else if arguments.contains("--check-antigravity") {
     do {
         let quota = try AntigravityQuota.read()
         for window in quota.windows {

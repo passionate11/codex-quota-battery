@@ -18,7 +18,7 @@ struct QuotaWindow: Codable, Equatable {
     }
 }
 
-struct QuotaReading: Codable {
+struct QuotaReading: Codable, Equatable {
     let windows: [QuotaWindow]
 
     var remaining: Double { windows.map(\.remaining).min() ?? 0 }
@@ -115,6 +115,14 @@ struct QuotaSnapshot: Codable {
     let quota: QuotaReading
     let checkedAt: Date
     private(set) var consecutiveFailures = 0
+    let passive: Bool?
+
+    init(quota: QuotaReading, checkedAt: Date, consecutiveFailures: Int = 0, passive: Bool? = nil) {
+        self.quota = quota
+        self.checkedAt = checkedAt
+        self.consecutiveFailures = consecutiveFailures
+        self.passive = passive
+    }
 
     var displayableQuota: QuotaReading? {
         consecutiveFailures < Self.failureLimit ? quota : nil
