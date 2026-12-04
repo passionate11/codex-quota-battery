@@ -2,6 +2,19 @@
 
 一个纯原生 Swift / AppKit 编写的轻量 macOS 菜单栏小工具，零第三方依赖、不占 Dock 栏。默认显示 **Antigravity (Gemini)** 的 5 小时和 7 天剩余额度；**Codex (GPT)** 7 天剩余额度作为可选项（默认关闭），可在详情面板底部开关或右键菜单中按需开启。点击菜单栏图标可查看各额度窗口进度条与重置倒计时。
 
+<table>
+  <tr>
+    <td align="center" valign="top">
+      <img src="assets/preview-antigravity.png" width="342" alt="Quota Battery 默认模式（仅 Antigravity，浅色外观）" /><br />
+      <sub><b>默认模式（仅 Antigravity · 浅色外观）</b></sub>
+    </td>
+    <td align="center" valign="top">
+      <img src="assets/preview-codex-enabled.png" width="342" alt="Quota Battery 开启 Codex (GPT) 后（深色外观）" /><br />
+      <sub><b>开启 Codex (GPT) 后（深色外观）</b></sub>
+    </td>
+  </tr>
+</table>
+
 ## 工作原理与隐私说明
 
 - **不读取或提取任何 OAuth Token / 账号凭证**：所有查询均通过本机官方 CLI 自身登录态完成，数据仅保存在本机。
