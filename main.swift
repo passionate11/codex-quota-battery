@@ -29,6 +29,7 @@ private enum QuotaSource: CaseIterable {
 }
 
 final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+    private static let codexEnabledKey = "codexEnabled"
     private static let codexPollInterval: TimeInterval = 180
     private static let maximumInputIdleTime: TimeInterval = 180
 
@@ -42,9 +43,15 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var refreshing: Set<QuotaSource> = []
     private var codexPollTimer: Timer?
     private var lastCodexQuery: TimeInterval?
+    private var isCodexEnabled = false
+
+    private var activeSources: [QuotaSource] {
+        isCodexEnabled ? [.codex, .antigravity] : [.antigravity]
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let button = statusItem.button else { return }
+        isCodexEnabled = UserDefaults.standard.bool(forKey: Self.codexEnabledKey)
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
         button.target = self
@@ -55,7 +62,9 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.animates = false
         popover.delegate = self
         popover.contentViewController = details
+        details.isCodexEnabled = isCodexEnabled
         details.refresh = { [weak self] in self?.refreshManually() }
+        details.toggleCodex = { [weak self] enabled in self?.setCodexEnabled(enabled) }
 
         for source in QuotaSource.allCases {
             if let data = UserDefaults.standard.data(forKey: source.cacheKey),
@@ -74,10 +83,31 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                 self?.applyAntigravityStatusLine(reading)
             }
         }
-        pollCodexWhenActive()
+        if isCodexEnabled {
+            pollCodexWhenActive()
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil
         )
+    }
+
+    private func setCodexEnabled(_ enabled: Bool) {
+        guard isCodexEnabled != enabled else { return }
+        isCodexEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.codexEnabledKey)
+        details.isCodexEnabled = enabled
+        if enabled {
+            pollCodexWhenActive()
+        } else {
+            codexPollTimer?.invalidate()
+            codexPollTimer = nil
+        }
+        details.isRefreshing = !refreshing.intersection(activeSources).isEmpty
+        show()
+    }
+
+    @objc private func toggleCodexFromMenu(_ sender: NSMenuItem) {
+        setCodexEnabled(!isCodexEnabled)
     }
 
     private func cachedMessage(for source: QuotaSource) -> String? {
@@ -121,7 +151,7 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func show() {
-        let sections = QuotaSource.allCases.map { source in
+        let sections = activeSources.map { source in
             QuotaSection(title: source.title, windows: snapshots[source]?.displayableQuota?.windows ?? [],
                          message: messages[source])
         }
@@ -130,9 +160,10 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             popover.contentSize = contentSize
         }
         guard let button = statusItem.button else { return }
-        let codex = snapshots[.codex]?.displayableQuota?.window(minutes: 10_080)
+        let codex = isCodexEnabled ? snapshots[.codex]?.displayableQuota?.window(minutes: 10_080) : nil
         let gemini = snapshots[.antigravity]?.displayableQuota
         button.image = Self.statusImage(codex: codex?.percent,
+                                        showCodex: isCodexEnabled,
                                         geminiFiveHour: gemini?.window(minutes: 300)?.percent,
                                         geminiWeekly: gemini?.window(minutes: 10_080)?.percent)
         let description = sections.map { section in
@@ -144,10 +175,15 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func refreshManually() {
-        for source in QuotaSource.allCases { refresh(source) }
+        for source in activeSources { refresh(source) }
     }
 
     private func pollCodexWhenActive() {
+        guard isCodexEnabled else {
+            codexPollTimer?.invalidate()
+            codexPollTimer = nil
+            return
+        }
         let now = ProcessInfo.processInfo.systemUptime
         let remainingDelay = lastCodexQuery.map { Self.codexPollInterval - (now - $0) } ?? 0
         if remainingDelay <= 0 && Self.hasRecentLocalInput() {
@@ -176,6 +212,7 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func refresh(_ source: QuotaSource) {
+        guard source != .codex || isCodexEnabled else { return }
         guard refreshing.insert(source).inserted else { return }
         if source == .codex { lastCodexQuery = ProcessInfo.processInfo.systemUptime }
         details.isRefreshing = true
@@ -184,7 +221,8 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.refreshing.remove(source)
-                self.details.isRefreshing = !self.refreshing.isEmpty
+                self.details.isRefreshing = !self.refreshing.intersection(self.activeSources).isEmpty
+                guard source != .codex || self.isCodexEnabled else { return }
                 switch result {
                 case .success(let reading):
                     let passive: Bool? = source == .antigravity ? false : nil
@@ -210,7 +248,9 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     @objc private func didWake(_ notification: Notification) {
-        pollCodexWhenActive()
+        if isCodexEnabled {
+            pollCodexWhenActive()
+        }
         antigravityWatcher?.checkNow()
     }
 
@@ -225,6 +265,11 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         popover.performClose(sender)
         let menu = NSMenu()
+        let codexItem = NSMenuItem(title: "显示 Codex (GPT)", action: #selector(toggleCodexFromMenu(_:)), keyEquivalent: "")
+        codexItem.target = self
+        codexItem.state = isCodexEnabled ? .on : .off
+        menu.addItem(codexItem)
+        menu.addItem(.separator())
         let appName = Bundle.main.object(forInfoDictionaryKey: "CFBundleDisplayName") as? String ?? "Quota Battery"
         let quit = NSMenuItem(title: "退出 \(appName)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
         quit.target = NSApp
@@ -253,10 +298,7 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         dismissalMonitors.removeAll()
     }
 
-    private static func statusImage(codex: Int?, geminiFiveHour: Int?, geminiWeekly: Int?) -> NSImage {
-        let terminal = NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 14, weight: .semibold))
-        let codexReading = reading(codex, size: 13)
+    private static func statusImage(codex: Int?, showCodex: Bool, geminiFiveHour: Int?, geminiWeekly: Int?) -> NSImage {
         let fiveHourReading = reading(geminiFiveHour, size: 9.7)
         let weeklyReading = reading(geminiWeekly, size: 9.7)
 
@@ -265,14 +307,20 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let groupGap: CGFloat = 10
         let terminalWidth: CGFloat = 17
         let antigravityWidth: CGFloat = 16
-        let codexRight = inset + terminalWidth + iconGap + ceil(codexReading.size().width)
-        let antigravityX = codexRight + groupGap
+
+        let terminal = showCodex ? NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 14, weight: .semibold)) : nil
+        let codexReading = showCodex ? reading(codex, size: 13) : nil
+        let codexRight = codexReading.map { inset + terminalWidth + iconGap + ceil($0.size().width) }
+        let antigravityX = codexRight.map { $0 + groupGap } ?? inset
         let geminiWidth = ceil(max(fiveHourReading.size().width, weeklyReading.size().width))
         let geminiRight = antigravityX + antigravityWidth + iconGap + geminiWidth
 
         let image = NSImage(size: NSSize(width: geminiRight + inset, height: 22), flipped: false) { _ in
-            terminal?.draw(in: NSRect(x: inset, y: 4.5, width: terminalWidth, height: 13))
-            drawReading(codexReading, right: codexRight, centerY: 11)
+            if let codexReading, let codexRight {
+                terminal?.draw(in: NSRect(x: inset, y: 4.5, width: terminalWidth, height: 13))
+                drawReading(codexReading, right: codexRight, centerY: 11)
+            }
             drawAntigravityMark(atX: antigravityX, y: 4)
             drawReading(fiveHourReading, right: geminiRight, centerY: 16.5)
             drawReading(weeklyReading, right: geminiRight, centerY: 5.5)

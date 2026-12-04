@@ -8,6 +8,12 @@ struct QuotaSection: Equatable {
 
 final class QuotaDetailsController: NSViewController {
     var refresh: (() -> Void)?
+    var toggleCodex: ((Bool) -> Void)?
+    var isCodexEnabled = false {
+        didSet {
+            codexSwitch.state = isCodexEnabled ? .on : .off
+        }
+    }
     var isRefreshing = false {
         didSet {
             refreshButton.isHidden = isRefreshing
@@ -25,6 +31,9 @@ final class QuotaDetailsController: NSViewController {
     private let body = FlippedView()
     private let refreshButton = NSButton()
     private let refreshIndicator = NSProgressIndicator()
+    private let footerDivider = NSBox()
+    private let codexLabel = NSTextField(labelWithString: "显示 Codex (GPT)")
+    private let codexSwitch = NSSwitch()
     private var displayedSections: [QuotaSection] = []
     private var countdowns: [(resetsAt: Date?, label: NSTextField)] = []
     private var timer: Timer?
@@ -57,6 +66,20 @@ final class QuotaDetailsController: NSViewController {
         refreshIndicator.setAccessibilityLabel("正在刷新额度")
         view.addSubview(refreshIndicator)
         view.addSubview(body)
+
+        footerDivider.boxType = .separator
+        view.addSubview(footerDivider)
+
+        codexLabel.font = .systemFont(ofSize: 12)
+        codexLabel.textColor = .secondaryLabelColor
+        view.addSubview(codexLabel)
+
+        codexSwitch.controlSize = .mini
+        codexSwitch.state = isCodexEnabled ? .on : .off
+        codexSwitch.target = self
+        codexSwitch.action = #selector(codexSwitchChanged)
+        codexSwitch.setAccessibilityLabel("显示 Codex (GPT) 额度")
+        view.addSubview(codexSwitch)
     }
 
     func show(_ sections: [QuotaSection]) -> NSSize? {
@@ -94,8 +117,21 @@ final class QuotaDetailsController: NSViewController {
         }
 
         body.frame = NSRect(x: margin, y: 45, width: contentWidth, height: y)
+
+        let dividerY = body.frame.maxY + 6
+        footerDivider.frame = NSRect(x: margin, y: dividerY, width: contentWidth, height: 1)
+
+        let switchSize = codexSwitch.fittingSize
+        let footerHeight = max(20, ceil(switchSize.height))
+        let footerY = dividerY + 10
+        codexLabel.frame = NSRect(x: margin, y: footerY + (footerHeight - 17) / 2,
+                                  width: contentWidth - switchSize.width - 8, height: 17)
+        codexSwitch.frame = NSRect(x: width - margin - switchSize.width,
+                                   y: footerY + (footerHeight - switchSize.height) / 2,
+                                   width: switchSize.width, height: switchSize.height)
+
         updateCountdowns()
-        return NSSize(width: width, height: body.frame.maxY + margin)
+        return NSSize(width: width, height: footerY + footerHeight + 12)
     }
 
     private func addRow(for window: QuotaWindow, frame: NSRect) {
@@ -140,6 +176,10 @@ final class QuotaDetailsController: NSViewController {
 
     @objc private func requestRefresh() {
         refresh?()
+    }
+
+    @objc private func codexSwitchChanged() {
+        toggleCodex?(codexSwitch.state == .on)
     }
 
     @objc private func updateCountdowns() {
