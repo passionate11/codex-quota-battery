@@ -1,15 +1,25 @@
 import AppKit
 
 struct QuotaSection: Equatable {
+    enum IconKind: Equatable {
+        case codex
+        case antigravity
+    }
+
     let title: String
+    let icon: IconKind
     let windows: [QuotaWindow]
     let weeklyTrend: WeeklyTrendData?
+    let statusNote: String?
     let message: String?
 
-    init(title: String, windows: [QuotaWindow], weeklyTrend: WeeklyTrendData? = nil, message: String?) {
+    init(title: String, icon: IconKind = .antigravity, windows: [QuotaWindow],
+         weeklyTrend: WeeklyTrendData? = nil, statusNote: String? = nil, message: String?) {
         self.title = title
+        self.icon = icon
         self.windows = windows
         self.weeklyTrend = weeklyTrend
+        self.statusNote = statusNote
         self.message = message
     }
 }
@@ -35,12 +45,13 @@ final class QuotaDetailsController: NSViewController {
         }
     }
 
-    private let width: CGFloat = 304
-    private let margin: CGFloat = 16
+    private let width: CGFloat = 316
+    private let margin: CGFloat = 14
     private let body = FlippedView()
-    private let refreshButton = NSButton()
+    private let refreshBackground = RefreshBackground()
+    private let refreshButton = HoverIconButton()
     private let refreshIndicator = NSProgressIndicator()
-    private let footerDivider = NSBox()
+    private let codexIcon = NSImageView()
     private let codexLabel = NSTextField(labelWithString: "显示 Codex (GPT)")
     private let codexSwitch = NSSwitch()
     private var displayedSections: [QuotaSection] = []
@@ -50,15 +61,16 @@ final class QuotaDetailsController: NSViewController {
     override func loadView() {
         view = FlippedView()
 
-        let title = label("剩余额度", frame: NSRect(x: margin, y: 15, width: 190, height: 22),
+        let title = label("剩余额度", frame: NSRect(x: margin + 2, y: 14, width: 200, height: 22),
                           font: .systemFont(ofSize: 15, weight: .semibold))
         view.addSubview(title)
 
-        let refreshFrame = NSRect(x: width - margin - 28, y: 11, width: 28, height: 28)
-        view.addSubview(RefreshBackground(frame: refreshFrame))
+        let refreshFrame = NSRect(x: width - margin - 26, y: 12, width: 26, height: 26)
+        refreshBackground.frame = refreshFrame
+        view.addSubview(refreshBackground)
 
         refreshButton.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 13, weight: .semibold))
+            .withSymbolConfiguration(.init(pointSize: 12.5, weight: .semibold))
         refreshButton.isBordered = false
         refreshButton.contentTintColor = .secondaryLabelColor
         refreshButton.frame = refreshFrame
@@ -66,20 +78,26 @@ final class QuotaDetailsController: NSViewController {
         refreshButton.action = #selector(requestRefresh)
         refreshButton.toolTip = "刷新额度"
         refreshButton.setAccessibilityLabel("刷新额度")
+        refreshButton.onHoverChanged = { [weak self] hovered in
+            self?.refreshBackground.isHovered = hovered
+        }
         view.addSubview(refreshButton)
 
         refreshIndicator.style = .spinning
         refreshIndicator.controlSize = .small
         refreshIndicator.isHidden = true
-        refreshIndicator.frame = refreshFrame.insetBy(dx: 6, dy: 6)
+        refreshIndicator.frame = refreshFrame.insetBy(dx: 5, dy: 5)
         refreshIndicator.setAccessibilityLabel("正在刷新额度")
         view.addSubview(refreshIndicator)
         view.addSubview(body)
 
-        footerDivider.boxType = .separator
-        view.addSubview(footerDivider)
+        codexIcon.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: nil)?
+            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
+        codexIcon.contentTintColor = .secondaryLabelColor
+        codexIcon.setAccessibilityElement(false)
+        view.addSubview(codexIcon)
 
-        codexLabel.font = .systemFont(ofSize: 12)
+        codexLabel.font = .systemFont(ofSize: 12, weight: .medium)
         codexLabel.textColor = .secondaryLabelColor
         view.addSubview(codexLabel)
 
@@ -95,55 +113,28 @@ final class QuotaDetailsController: NSViewController {
         guard sections != displayedSections else { return nil }
         displayedSections = sections
         _ = view
-        let contentWidth = width - 2 * margin
-        let rowHeight: CGFloat = 61
+        let cardWidth = width - 2 * margin
         body.subviews = []
         countdowns.removeAll(keepingCapacity: true)
+
         var y: CGFloat = 0
         for (index, section) in sections.enumerated() {
-            if index > 0 {
-                let divider = NSBox(frame: NSRect(x: 0, y: y + 4, width: contentWidth, height: 1))
-                divider.boxType = .separator
-                body.addSubview(divider)
-                y += 15
-            }
-            let header = label(section.title, frame: NSRect(x: 0, y: y, width: contentWidth, height: 19),
-                               font: .systemFont(ofSize: 12, weight: .semibold))
-            header.textColor = .secondaryLabelColor
-            body.addSubview(header)
-            y += 21
-            for window in section.windows {
-                addRow(for: window, frame: NSRect(x: 0, y: y, width: contentWidth, height: rowHeight))
-                y += rowHeight + 5
-            }
-            if let trend = section.weeklyTrend {
-                let trendHeight: CGFloat = 112
-                let trendView = WeeklyTrendView(frame: NSRect(x: 0, y: y + 4, width: contentWidth, height: trendHeight),
-                                                data: trend,
-                                                onSelectRange: { [weak self] range in self?.selectTrendRange?(range) })
-                body.addSubview(trendView)
-                y += trendHeight + 8
-            }
-            if let message = section.message {
-                let status = label(message, frame: NSRect(x: 0, y: y, width: contentWidth, height: 20),
-                                   font: .systemFont(ofSize: section.windows.isEmpty ? 13 : 11))
-                status.textColor = .secondaryLabelColor
-                body.addSubview(status)
-                y += 21
-            }
+            if index > 0 { y += 10 }
+            let card = buildSectionCard(section, width: cardWidth)
+            card.frame.origin = NSPoint(x: 0, y: y)
+            body.addSubview(card)
+            y += card.frame.height
         }
 
-        body.frame = NSRect(x: margin, y: 45, width: contentWidth, height: y)
-
-        let dividerY = body.frame.maxY + 6
-        footerDivider.frame = NSRect(x: margin, y: dividerY, width: contentWidth, height: 1)
+        body.frame = NSRect(x: margin, y: 46, width: cardWidth, height: y)
 
         let switchSize = codexSwitch.fittingSize
         let footerHeight = max(20, ceil(switchSize.height))
-        let footerY = dividerY + 10
-        codexLabel.frame = NSRect(x: margin, y: footerY + (footerHeight - 17) / 2,
-                                  width: contentWidth - switchSize.width - 8, height: 17)
-        codexSwitch.frame = NSRect(x: width - margin - switchSize.width,
+        let footerY = body.frame.maxY + 11
+        codexIcon.frame = NSRect(x: margin + 3, y: footerY + (footerHeight - 13) / 2, width: 14, height: 13)
+        codexLabel.frame = NSRect(x: margin + 22, y: footerY + (footerHeight - 17) / 2,
+                                  width: cardWidth - switchSize.width - 28, height: 17)
+        codexSwitch.frame = NSRect(x: width - margin - 2 - switchSize.width,
                                    y: footerY + (footerHeight - switchSize.height) / 2,
                                    width: switchSize.width, height: switchSize.height)
 
@@ -151,30 +142,117 @@ final class QuotaDetailsController: NSViewController {
         return NSSize(width: width, height: footerY + footerHeight + 12)
     }
 
-    private func addRow(for window: QuotaWindow, frame: NSRect) {
+    private func buildSectionCard(_ section: QuotaSection, width: CGFloat) -> NSView {
+        let padX: CGFloat = 13
+        let padTop: CGFloat = 11
+        let padBottom: CGFloat = 12
+        let innerW = width - padX * 2
+        let card = SectionCardView(frame: NSRect(x: 0, y: 0, width: width, height: 10))
+        var y: CGFloat = padTop
+
+        // Header: service icon + title on left, subtle sync note on right
+        let iconView = ServiceIconView(frame: NSRect(x: padX, y: y + 2.5, width: 13, height: 13), kind: section.icon)
+        card.addSubview(iconView)
+
+        let noteWidth: CGFloat = section.statusNote == nil ? 0 : 96
+        let header = label(section.title,
+                           frame: NSRect(x: padX + 18, y: y, width: innerW - 18 - noteWidth, height: 18),
+                           font: .systemFont(ofSize: 12, weight: .semibold))
+        header.textColor = .secondaryLabelColor
+        card.addSubview(header)
+
+        if let note = section.statusNote {
+            let noteLabel = label(note,
+                                  frame: NSRect(x: padX + innerW - noteWidth, y: y + 1, width: noteWidth, height: 16),
+                                  font: .monospacedDigitSystemFont(ofSize: 10.5, weight: .regular))
+            noteLabel.alignment = .right
+            noteLabel.textColor = .tertiaryLabelColor
+            card.addSubview(noteLabel)
+        }
+        y += 24
+
+        let rowHeight: CGFloat = 58
+        for (idx, window) in section.windows.enumerated() {
+            if idx > 0 { y += 6 }
+            let pacingRemaining = (window.windowDurationMins == 10_080)
+                ? Self.linearPacingRemaining(resetsAt: window.resetsAt, now: section.weeklyTrend?.now ?? Date())
+                : nil
+            let row = buildQuotaRow(for: window, pacingRemaining: pacingRemaining,
+                                    frame: NSRect(x: padX, y: y, width: innerW, height: rowHeight))
+            card.addSubview(row)
+            y += rowHeight
+        }
+
+        if let trend = section.weeklyTrend {
+            let trendHeight: CGFloat = 110
+            let trendView = WeeklyTrendView(frame: NSRect(x: padX, y: y + 6, width: innerW, height: trendHeight),
+                                            data: trend,
+                                            onSelectRange: { [weak self] range in self?.selectTrendRange?(range) })
+            card.addSubview(trendView)
+            y += trendHeight + 6
+        }
+
+        if let message = section.message {
+            let status = label(message, frame: NSRect(x: padX, y: y + 2, width: innerW, height: 20),
+                               font: .systemFont(ofSize: 12.5, weight: .regular))
+            status.textColor = .secondaryLabelColor
+            card.addSubview(status)
+            y += 22
+        }
+
+        card.frame.size.height = y + padBottom
+        return card
+    }
+
+    private func buildQuotaRow(for window: QuotaWindow, pacingRemaining: Double?, frame: NSRect) -> NSView {
         let row = FlippedView(frame: frame)
-        let numberWidth: CGFloat = 66
-        let name = label(window.name, frame: NSRect(x: 0, y: 4, width: frame.width - numberWidth, height: 21),
+        let numberWidth: CGFloat = 78
+        let name = label(window.name, frame: NSRect(x: 0, y: 5, width: frame.width - numberWidth, height: 20),
                          font: .systemFont(ofSize: 13, weight: .medium))
         let percentFrame = NSRect(x: frame.width - numberWidth, y: 0, width: numberWidth, height: 25)
-        let percent = label("\(window.percent)%", frame: percentFrame,
-                            font: .monospacedDigitSystemFont(ofSize: 18, weight: .semibold))
+        let percent = NSTextField(labelWithAttributedString: Self.formattedPercent(window.percent, isLow: window.remaining < 20))
+        percent.frame = percentFrame
         percent.alignment = .right
         percent.setAccessibilityLabel("剩余 \(window.percent)%")
 
-        let progress = QuotaProgressBar(frame: NSRect(x: 0, y: 31, width: frame.width, height: 4),
-                                        remaining: window.remaining)
-        let clock = NSImageView(frame: NSRect(x: 0, y: 45, width: 12, height: 12))
+        let progress = QuotaProgressBar(frame: NSRect(x: 0, y: 29, width: frame.width, height: 10),
+                                        remaining: window.remaining,
+                                        pacingRemaining: pacingRemaining)
+
+        let clock = NSImageView(frame: NSRect(x: 0, y: 44, width: 11.5, height: 11.5))
         clock.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
         clock.contentTintColor = .secondaryLabelColor
         clock.setAccessibilityElement(false)
-        let countdown = label("", frame: NSRect(x: 17, y: 42, width: frame.width - 17, height: 19),
-                              font: .monospacedDigitSystemFont(ofSize: 12, weight: .regular))
+        let countdown = label("", frame: NSRect(x: 16, y: 41.5, width: frame.width - 16, height: 17),
+                              font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular))
         countdown.textColor = .secondaryLabelColor
 
         for item in [name, percent, progress, clock, countdown] as [NSView] { row.addSubview(item) }
-        body.addSubview(row)
         countdowns.append((window.resetsAt, countdown))
+        return row
+    }
+
+    private static func formattedPercent(_ value: Int, isLow: Bool) -> NSAttributedString {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        let result = NSMutableAttributedString(string: "\(value)", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 19.5, weight: .semibold),
+            .foregroundColor: isLow ? NSColor.systemOrange : NSColor.labelColor,
+            .paragraphStyle: style
+        ])
+        result.append(NSAttributedString(string: "%", attributes: [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
+            .foregroundColor: isLow ? NSColor.systemOrange.withAlphaComponent(0.85) : NSColor.secondaryLabelColor,
+            .paragraphStyle: style
+        ]))
+        return result
+    }
+
+    private static func linearPacingRemaining(resetsAt: Date?, now: Date) -> Double? {
+        guard let resetsAt, resetsAt > now else { return nil }
+        let cycle: TimeInterval = 7 * 86_400
+        let remainingFraction = min(1, max(0, resetsAt.timeIntervalSince(now) / cycle))
+        return remainingFraction * 100
     }
 
     override func viewDidAppear() {
@@ -229,26 +307,140 @@ final class QuotaDetailsController: NSViewController {
 
 private final class QuotaProgressBar: NSView {
     private let remaining: Double
+    private let pacingRemaining: Double?
 
-    init(frame: NSRect, remaining: Double) {
+    init(frame: NSRect, remaining: Double, pacingRemaining: Double? = nil) {
         self.remaining = remaining
+        self.pacingRemaining = pacingRemaining
         super.init(frame: frame)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("QuotaProgressBar is created programmatically") }
 
-    override func draw(_ dirtyRect: NSRect) {
-        let radius = bounds.height / 2
-        NSColor.labelColor.withAlphaComponent(0.12).setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: radius, yRadius: radius).fill()
+    override var isFlipped: Bool { true }
 
-        var fill = bounds
-        fill.size.width *= remaining / 100
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let barHeight: CGFloat = 6
+        let barRect = NSRect(x: 0, y: (bounds.height - barHeight) / 2, width: bounds.width, height: barHeight)
+        let radius = barHeight / 2
+
+        let trackColor = isDark
+            ? NSColor.white.withAlphaComponent(0.11)
+            : NSColor.black.withAlphaComponent(0.10)
+        trackColor.setFill()
+        let trackPath = NSBezierPath(roundedRect: barRect, xRadius: radius, yRadius: radius)
+        trackPath.fill()
+
+        var fill = barRect
+        fill.size.width *= min(1, max(0, remaining / 100))
         if fill.width > 0 {
-            let accent = remaining < 20 ? NSColor.systemOrange : NSColor.labelColor.withAlphaComponent(0.55)
-            accent.setFill()
-            NSBezierPath(roundedRect: fill, xRadius: min(radius, fill.width / 2), yRadius: radius).fill()
+            let fillPath = NSBezierPath(roundedRect: fill, xRadius: min(radius, fill.width / 2), yRadius: radius)
+            let isLow = remaining < 20
+            let topColor: NSColor
+            let botColor: NSColor
+            if isLow {
+                topColor = NSColor.systemOrange.withAlphaComponent(0.95)
+                botColor = NSColor.systemOrange.withAlphaComponent(0.78)
+            } else if isDark {
+                topColor = NSColor.white.withAlphaComponent(0.84)
+                botColor = NSColor.white.withAlphaComponent(0.68)
+            } else {
+                topColor = NSColor.black.withAlphaComponent(0.76)
+                botColor = NSColor.black.withAlphaComponent(0.60)
+            }
+            NSGraphicsContext.saveGraphicsState()
+            fillPath.addClip()
+            if let gradient = NSGradient(starting: topColor, ending: botColor) {
+                gradient.draw(in: fill, angle: 90)
+            } else {
+                topColor.setFill()
+                fill.fill()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+        }
+
+        // Subtle linear 7-day pacing marker notch on the weekly bar
+        if let pacing = pacingRemaining, pacing > 2, pacing < 98 {
+            let tickX = barRect.minX + barRect.width * CGFloat(pacing / 100)
+            let tickRect = NSRect(x: tickX - 1, y: barRect.minY - 2, width: 2, height: barHeight + 4)
+            let tickPath = NSBezierPath(roundedRect: tickRect, xRadius: 1, yRadius: 1)
+            let onFilled = pacing <= remaining
+            let tickColor: NSColor
+            if isDark {
+                tickColor = onFilled
+                    ? NSColor(calibratedWhite: 0.14, alpha: 0.92)
+                    : NSColor.white.withAlphaComponent(0.68)
+            } else {
+                tickColor = onFilled
+                    ? NSColor.white.withAlphaComponent(0.95)
+                    : NSColor.black.withAlphaComponent(0.55)
+            }
+            tickColor.setFill()
+            tickPath.fill()
+        }
+    }
+}
+
+private final class SectionCardView: NSView {
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let rect = bounds.insetBy(dx: 0.5, dy: 0.5)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 11, yRadius: 11)
+        let fill = isDark
+            ? NSColor.white.withAlphaComponent(0.055)
+            : NSColor.white.withAlphaComponent(0.42)
+        fill.setFill()
+        path.fill()
+
+        let stroke = isDark
+            ? NSColor.white.withAlphaComponent(0.10)
+            : NSColor.black.withAlphaComponent(0.07)
+        stroke.setStroke()
+        path.lineWidth = 0.6
+        path.stroke()
+    }
+}
+
+private final class ServiceIconView: NSView {
+    private let kind: QuotaSection.IconKind
+
+    init(frame: NSRect, kind: QuotaSection.IconKind) {
+        self.kind = kind
+        super.init(frame: frame)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("ServiceIconView is created programmatically") }
+
+    override func draw(_ dirtyRect: NSRect) {
+        switch kind {
+        case .antigravity:
+            let scaleX = bounds.width / 16.0
+            let scaleY = bounds.height / 14.0
+            let scale = min(scaleX, scaleY)
+            let ox = (bounds.width - 16 * scale) / 2
+            let oy = (bounds.height - 14 * scale) / 2
+            func pt(_ dx: CGFloat, _ dy: CGFloat) -> NSPoint { NSPoint(x: ox + dx * scale, y: oy + dy * scale) }
+            let mark = NSBezierPath()
+            mark.move(to: pt(0, 0))
+            mark.curve(to: pt(8, 14), controlPoint1: pt(3.6, 3.6), controlPoint2: pt(3.2, 14))
+            mark.curve(to: pt(16, 0), controlPoint1: pt(12.8, 14), controlPoint2: pt(12.4, 3.6))
+            mark.curve(to: pt(8, 6.4), controlPoint1: pt(12.4, 0), controlPoint2: pt(11.6, 6.4))
+            mark.curve(to: pt(0, 0), controlPoint1: pt(4.4, 6.4), controlPoint2: pt(3.6, 0))
+            mark.close()
+            NSColor.secondaryLabelColor.setFill()
+            mark.fill()
+        case .codex:
+            if let img = NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(pointSize: 10.5, weight: .semibold).applying(.init(paletteColors: [.secondaryLabelColor]))) {
+                let sz = img.size
+                img.draw(in: NSRect(x: (bounds.width - sz.width) / 2, y: (bounds.height - sz.height) / 2,
+                                    width: sz.width, height: sz.height))
+            }
         }
     }
 }
@@ -258,9 +450,41 @@ private final class FlippedView: NSView {
 }
 
 private final class RefreshBackground: NSView {
+    var isHovered = false {
+        didSet {
+            guard isHovered != oldValue else { return }
+            needsDisplay = true
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.labelColor.withAlphaComponent(0.055).setFill()
+        let alpha: CGFloat = isHovered ? 0.11 : 0.055
+        NSColor.labelColor.withAlphaComponent(alpha).setFill()
         NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5)).fill()
+    }
+}
+
+private final class HoverIconButton: NSButton {
+    var onHoverChanged: ((Bool) -> Void)?
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        addTrackingArea(NSTrackingArea(rect: bounds,
+                                       options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        onHoverChanged?(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onHoverChanged?(false)
     }
 }
 

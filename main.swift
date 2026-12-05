@@ -20,6 +20,13 @@ private enum QuotaSource: CaseIterable {
         }
     }
 
+    var iconKind: QuotaSection.IconKind {
+        switch self {
+        case .codex: .codex
+        case .antigravity: .antigravity
+        }
+    }
+
     var historyKey: String {
         switch self {
         case .codex: "codex"
@@ -137,11 +144,14 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     private func cachedMessage(for source: QuotaSource) -> String? {
         guard let snapshot = snapshots[source], snapshot.displayableQuota != nil else { return nil }
-        let checkedAt = snapshot.checkedAt.formatted(.dateTime.month().day().hour().minute())
+        let isToday = Calendar.current.isDateInToday(snapshot.checkedAt)
+        let timeFormatter = DateFormatter()
+        timeFormatter.dateFormat = isToday ? "HH:mm" : "M/d HH:mm"
+        let timeStr = timeFormatter.string(from: snapshot.checkedAt)
         if source == .antigravity {
-            return snapshot.passive == true ? "agy 自动同步于 \(checkedAt)" : "手动查询于 \(checkedAt)"
+            return snapshot.passive == true ? "\(timeStr) 同步" : "\(timeStr) 手动"
         }
-        return "上次成功查询于 \(checkedAt)"
+        return "\(timeStr) 更新"
     }
 
     private func applyAntigravityStatusLine(_ reading: AntigravityQuota.StatusLineReading, render: Bool = true) {
@@ -216,8 +226,15 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                     range: trendRange
                 )
             }
-            return QuotaSection(title: source.title, windows: windows, weeklyTrend: weeklyTrend,
-                                message: messages[source])
+            let hasWindows = !windows.isEmpty
+            let statusNote = hasWindows ? cachedMessage(for: source) : nil
+            let emptyMessage = hasWindows ? nil : messages[source]
+            return QuotaSection(title: source.title,
+                                icon: source.iconKind,
+                                windows: windows,
+                                weeklyTrend: weeklyTrend,
+                                statusNote: statusNote,
+                                message: emptyMessage)
         }
         if let contentSize = details.show(sections),
            popover.contentSize != contentSize {
@@ -232,7 +249,8 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                         geminiWeekly: gemini?.window(minutes: 10_080)?.percent)
         let description = sections.map { section in
             let windows = section.windows.map { "\($0.name)剩余 \($0.percent)%" }
-            return ([section.title] + windows + [section.message].compactMap { $0 }).joined(separator: " · ")
+            let note = section.statusNote ?? section.message
+            return ([section.title] + windows + [note].compactMap { $0 }).joined(separator: " · ")
         }.joined(separator: "\n")
         button.toolTip = description
         button.setAccessibilityLabel(description)
