@@ -223,11 +223,21 @@ final class QuotaDetailsController: NSViewController {
         clock.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
         clock.contentTintColor = .secondaryLabelColor
         clock.setAccessibilityElement(false)
-        let countdown = label("", frame: NSRect(x: 16, y: 41.5, width: frame.width - 16, height: 17),
+        let paceWidth: CGFloat = pacingRemaining == nil ? 0 : 88
+        let countdown = label("", frame: NSRect(x: 16, y: 41.5, width: frame.width - 16 - paceWidth, height: 17),
                               font: .monospacedDigitSystemFont(ofSize: 11.5, weight: .regular))
         countdown.textColor = .secondaryLabelColor
 
         for item in [name, percent, progress, clock, countdown] as [NSView] { row.addSubview(item) }
+        if let pacingRemaining {
+            let paceText = "匀速应剩 \(Int(pacingRemaining.rounded()))%"
+            let paceLabel = label(paceText,
+                                  frame: NSRect(x: frame.width - paceWidth, y: 42, width: paceWidth, height: 16),
+                                  font: .monospacedDigitSystemFont(ofSize: 11, weight: .medium))
+            paceLabel.alignment = .right
+            paceLabel.textColor = .tertiaryLabelColor
+            row.addSubview(paceLabel)
+        }
         countdowns.append((window.resetsAt, countdown))
         return row
     }
@@ -555,10 +565,18 @@ private final class WeeklyTrendView: NSView {
             summaryLabel.stringValue = text
             summaryLabel.textColor = remaining < 20 ? .systemOrange : .labelColor
         case .unrecorded:
-            summaryLabel.stringValue = "\(cell.hoverLabel) · 暂无记录"
+            if let expected = cell.expectedRemaining {
+                summaryLabel.stringValue = "\(cell.hoverLabel) · 匀速应剩 \(Int(expected.rounded()))%"
+            } else {
+                summaryLabel.stringValue = "\(cell.hoverLabel) · 暂无记录"
+            }
             summaryLabel.textColor = .secondaryLabelColor
         case .future:
-            summaryLabel.stringValue = "\(cell.hoverLabel) · 未到"
+            if let expected = cell.expectedRemaining {
+                summaryLabel.stringValue = "\(cell.hoverLabel) · 匀速应剩 \(Int(expected.rounded()))%"
+            } else {
+                summaryLabel.stringValue = "\(cell.hoverLabel) · 未到"
+            }
             summaryLabel.textColor = .secondaryLabelColor
         }
     }
@@ -671,6 +689,7 @@ private struct WeeklyBatteryCell {
     let axisLabel: String
     let hoverLabel: String
     let isCurrent: Bool
+    let expectedRemaining: Double?
     let state: State
 }
 
@@ -726,6 +745,12 @@ private struct WeeklyBatteryModel {
             }
         }
 
+        let expectedAt: (Date) -> Double? = { date in
+            guard hasPacing else { return nil }
+            let remainingFrac = windowEnd.timeIntervalSince(date) / Self.cycleDuration
+            return min(100, max(0, remainingFrac * 100))
+        }
+
         let builtCells: [WeeklyBatteryCell]
         let deltaLabelPrefix: String
         let periodDrop: Double?
@@ -763,14 +788,17 @@ private struct WeeklyBatteryModel {
 
             for offset in 0..<7 {
                 let dayStart = calendar.date(byAdding: .day, value: offset, to: firstDay) ?? todayStart
+                let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
                 let shortDate = dateFormatter.string(from: dayStart)
                 let isToday = calendar.isDate(dayStart, inSameDayAs: todayStart)
                 let axisLabel = isToday ? "今天" : shortDate
                 let hoverLabel = isToday ? "今天" : shortDate
+                let refTime = isToday ? now : min(dayEnd, windowEnd)
+                let expected = expectedAt(refTime)
 
                 if dayStart > todayStart {
                     result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
-                                                    isCurrent: false, state: .future))
+                                                    isCurrent: false, expectedRemaining: expected, state: .future))
                     continue
                 }
 
@@ -778,21 +806,24 @@ private struct WeeklyBatteryModel {
                     let todayPoints = pointsByDay[dayStart] ?? []
                     let baseline = previousRemaining ?? (todayPoints.count >= 2 ? todayPoints.first?.remaining : nil)
                     let drop = baseline.map { max(0, $0 - data.currentRemaining) }
-                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: true,
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
+                                                    isCurrent: true, expectedRemaining: expected,
                                                     state: .recorded(remaining: data.currentRemaining, drop: drop)))
                     previousRemaining = data.currentRemaining
                 } else if let dayPoints = pointsByDay[dayStart], let last = dayPoints.last {
                     let baseline = previousRemaining ?? (dayPoints.count >= 2 ? dayPoints.first?.remaining : nil)
                     let drop = baseline.map { max(0, $0 - last.remaining) }
-                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
+                                                    isCurrent: false, expectedRemaining: expected,
                                                     state: .recorded(remaining: last.remaining, drop: drop)))
                     previousRemaining = last.remaining
                 } else if let carried = previousRemaining {
-                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
+                                                    isCurrent: false, expectedRemaining: expected,
                                                     state: .recorded(remaining: carried, drop: 0)))
                 } else {
-                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
-                                                    state: .unrecorded))
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
+                                                    isCurrent: false, expectedRemaining: expected, state: .unrecorded))
                 }
             }
             builtCells = result
@@ -829,27 +860,31 @@ private struct WeeklyBatteryModel {
                 let hoverLabel = isCurrent
                     ? String(format: "%02d时–现在", hour)
                     : String(format: "%02d–%02d时", hour, nextHour)
+                let expected = expectedAt(isCurrent ? now : slotEnd)
 
                 let slotPoints = filtered.filter { $0.timestamp >= slotStart && $0.timestamp < slotEnd }
 
                 if isCurrent {
                     let baseline = previousRemaining ?? (slotPoints.count >= 2 ? slotPoints.first?.remaining : nil)
                     let drop = baseline.map { max(0, $0 - data.currentRemaining) }
-                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: true,
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
+                                                    isCurrent: true, expectedRemaining: expected,
                                                     state: .recorded(remaining: data.currentRemaining, drop: drop)))
                     previousRemaining = data.currentRemaining
                 } else if let last = slotPoints.last {
                     let baseline = previousRemaining ?? (slotPoints.count >= 2 ? slotPoints.first?.remaining : nil)
                     let drop = baseline.map { max(0, $0 - last.remaining) }
-                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
+                                                    isCurrent: false, expectedRemaining: expected,
                                                     state: .recorded(remaining: last.remaining, drop: drop)))
                     previousRemaining = last.remaining
                 } else if let carried = previousRemaining {
-                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
+                                                    isCurrent: false, expectedRemaining: expected,
                                                     state: .recorded(remaining: carried, drop: 0)))
                 } else {
-                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
-                                                    state: .unrecorded))
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
+                                                    isCurrent: false, expectedRemaining: expected, state: .unrecorded))
                 }
             }
             builtCells = result
@@ -1058,8 +1093,16 @@ private final class WeeklyBatteryCanvas: NSView {
                 }
 
                 let numY: CGFloat = insideFill ? (box.maxY - 17.5) : (box.minY + (box.height - fillH - 13) / 2)
+                let numRect = NSRect(x: box.minX, y: numY, width: box.width, height: 14)
+
+                // Proportional even-pace reference line inside the cell (avoiding digits)
+                if let expected = cell.expectedRemaining {
+                    drawExpectedLine(expected, in: box, clipPath: path, isDark: isDark,
+                                     isCurrent: cell.isCurrent, actualRemaining: clamped, avoidRect: numRect)
+                }
+
                 drawCenteredText("\(Int(clamped.rounded()))",
-                                 in: NSRect(x: box.minX, y: numY, width: box.width, height: 14),
+                                 in: numRect,
                                  font: .monospacedDigitSystemFont(ofSize: 10.5, weight: .bold),
                                  color: numColor)
 
@@ -1069,10 +1112,15 @@ private final class WeeklyBatteryCanvas: NSView {
                     : NSColor.black.withAlphaComponent(isHovered ? 0.09 : 0.055)
                 fill.setFill()
                 path.fill()
-                drawCenteredText("–",
-                                 in: NSRect(x: box.minX, y: box.midY - 7, width: box.width, height: 14),
-                                 font: .systemFont(ofSize: 11, weight: .medium),
-                                 color: NSColor.labelColor.withAlphaComponent(0.28))
+                if let expected = cell.expectedRemaining {
+                    drawExpectedLine(expected, in: box, clipPath: path, isDark: isDark,
+                                     isCurrent: false, actualRemaining: nil, avoidRect: nil)
+                } else {
+                    drawCenteredText("–",
+                                     in: NSRect(x: box.minX, y: box.midY - 7, width: box.width, height: 14),
+                                     font: .systemFont(ofSize: 11, weight: .medium),
+                                     color: NSColor.labelColor.withAlphaComponent(0.28))
+                }
 
             case .future:
                 let fill = isDark
@@ -1080,6 +1128,11 @@ private final class WeeklyBatteryCanvas: NSView {
                     : NSColor.black.withAlphaComponent(isHovered ? 0.07 : 0.04)
                 fill.setFill()
                 path.fill()
+
+                if let expected = cell.expectedRemaining {
+                    drawExpectedLine(expected, in: box, clipPath: path, isDark: isDark,
+                                     isCurrent: false, actualRemaining: nil, avoidRect: nil)
+                }
 
                 let dashed = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: 6.5, yRadius: 6.5)
                 dashed.setLineDash([2.5, 2.5], count: 2, phase: 0)
@@ -1095,6 +1148,56 @@ private final class WeeklyBatteryCanvas: NSView {
                              font: .monospacedDigitSystemFont(ofSize: 9.5, weight: labelWeight),
                              color: labelColor)
         }
+    }
+
+    private func drawExpectedLine(_ expected: Double, in box: NSRect, clipPath: NSBezierPath,
+                                  isDark: Bool, isCurrent: Bool, actualRemaining: Double?, avoidRect: NSRect?) {
+        guard expected > 4, expected < 96 else { return }
+        let y = round(box.maxY - box.height * CGFloat(expected / 100)) + 0.5
+        let insideWater = actualRemaining.map { expected <= $0 } ?? false
+
+        let lineColor: NSColor
+        if isCurrent {
+            if insideWater {
+                lineColor = isDark
+                    ? NSColor(calibratedWhite: 0.10, alpha: 0.72)
+                    : NSColor.white.withAlphaComponent(0.82)
+            } else {
+                lineColor = isDark
+                    ? NSColor.white.withAlphaComponent(0.68)
+                    : NSColor.black.withAlphaComponent(0.56)
+            }
+        } else {
+            if insideWater {
+                lineColor = isDark
+                    ? NSColor(calibratedWhite: 0.12, alpha: 0.36)
+                    : NSColor.white.withAlphaComponent(0.45)
+            } else {
+                lineColor = NSColor.labelColor.withAlphaComponent(0.24)
+            }
+        }
+
+        NSGraphicsContext.saveGraphicsState()
+        clipPath.addClip()
+        lineColor.setStroke()
+
+        let overlapsText = avoidRect.map { y >= $0.minY - 1 && y <= $0.maxY + 1 } ?? false
+        let line = NSBezierPath()
+        if overlapsText {
+            // Draw crisp left & right side ticks so the line never cuts through cell digits
+            let tickLen: CGFloat = isCurrent ? 5.5 : 4.5
+            line.move(to: NSPoint(x: box.minX + 1.5, y: y))
+            line.line(to: NSPoint(x: box.minX + 1.5 + tickLen, y: y))
+            line.move(to: NSPoint(x: box.maxX - 1.5 - tickLen, y: y))
+            line.line(to: NSPoint(x: box.maxX - 1.5, y: y))
+        } else {
+            line.move(to: NSPoint(x: box.minX + 2.5, y: y))
+            line.line(to: NSPoint(x: box.maxX - 2.5, y: y))
+            line.setLineDash([2.5, 2.0], count: 2, phase: 0)
+        }
+        line.lineWidth = isCurrent ? 1.25 : 0.9
+        line.stroke()
+        NSGraphicsContext.restoreGraphicsState()
     }
 
     private func drawCenteredText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor) {
