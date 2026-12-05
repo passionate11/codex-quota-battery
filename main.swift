@@ -20,6 +20,13 @@ private enum QuotaSource: CaseIterable {
         }
     }
 
+    var historyKey: String {
+        switch self {
+        case .codex: "codex"
+        case .antigravity: "antigravity"
+        }
+    }
+
     func read() throws -> QuotaReading {
         switch self {
         case .codex: try CodexQuota.read()
@@ -30,12 +37,14 @@ private enum QuotaSource: CaseIterable {
 
 final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private static let codexEnabledKey = "codexEnabled"
+    private static let trendRangeKey = "weeklyTrendRange"
     private static let codexPollInterval: TimeInterval = 180
     private static let maximumInputIdleTime: TimeInterval = 180
 
     private let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     private let popover = NSPopover()
     private let details = QuotaDetailsController()
+    private let history = QuotaHistoryStore()
     private var antigravityWatcher: AntigravityStatusLineWatcher?
     private var dismissalMonitors: [Any] = []
     private var snapshots: [QuotaSource: QuotaSnapshot] = [:]
@@ -44,6 +53,7 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var codexPollTimer: Timer?
     private var lastCodexQuery: TimeInterval?
     private var isCodexEnabled = false
+    private var trendRange: WeeklyTrendRange = .week
 
     private var activeSources: [QuotaSource] {
         isCodexEnabled ? [.codex, .antigravity] : [.antigravity]
@@ -52,6 +62,10 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard let button = statusItem.button else { return }
         isCodexEnabled = UserDefaults.standard.bool(forKey: Self.codexEnabledKey)
+        if let savedRange = UserDefaults.standard.string(forKey: Self.trendRangeKey),
+           let parsedRange = WeeklyTrendRange(rawValue: savedRange) {
+            trendRange = parsedRange
+        }
         button.imagePosition = .imageOnly
         button.imageScaling = .scaleNone
         button.target = self
@@ -65,11 +79,15 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         details.isCodexEnabled = isCodexEnabled
         details.refresh = { [weak self] in self?.refreshManually() }
         details.toggleCodex = { [weak self] enabled in self?.setCodexEnabled(enabled) }
+        details.selectTrendRange = { [weak self] range in self?.setTrendRange(range) }
 
         for source in QuotaSource.allCases {
             if let data = UserDefaults.standard.data(forKey: source.cacheKey),
                let snapshot = try? JSONDecoder().decode(QuotaSnapshot.self, from: data) {
                 snapshots[source] = snapshot
+                if let weekly = snapshot.quota.window(minutes: 10_080) {
+                    history.record(sourceKey: source.historyKey, window: weekly, at: snapshot.checkedAt)
+                }
             }
             let initialMessage = source == .codex ? "活跃时自动刷新" : "等待 agy 同步，或点击刷新"
             messages[source] = cachedMessage(for: source) ?? initialMessage
@@ -110,6 +128,13 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         setCodexEnabled(!isCodexEnabled)
     }
 
+    private func setTrendRange(_ range: WeeklyTrendRange) {
+        guard trendRange != range else { return }
+        trendRange = range
+        UserDefaults.standard.set(range.rawValue, forKey: Self.trendRangeKey)
+        show()
+    }
+
     private func cachedMessage(for source: QuotaSource) -> String? {
         guard let snapshot = snapshots[source], snapshot.displayableQuota != nil else { return nil }
         let checkedAt = snapshot.checkedAt.formatted(.dateTime.month().day().hour().minute())
@@ -120,15 +145,42 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func applyAntigravityStatusLine(_ reading: AntigravityQuota.StatusLineReading, render: Bool = true) {
+        let logUpdated = history.ingestAntigravityLog()
         if let existing = snapshots[.antigravity],
-           existing.displayableQuota != nil,
-           reading.updatedAt <= existing.checkedAt {
-            return
+           let existingQuota = existing.displayableQuota {
+            if reading.updatedAt <= existing.checkedAt {
+                if logUpdated && render { show() }
+                return
+            }
+            if isStalePassiveReading(reading.quota, comparedTo: existingQuota) {
+                if logUpdated && render { show() }
+                return
+            }
         }
         let merged = mergePartialAntigravityWindows(reading.quota, updatedAt: reading.updatedAt)
         save(QuotaSnapshot(quota: merged, checkedAt: reading.updatedAt, passive: true), for: .antigravity)
         messages[.antigravity] = cachedMessage(for: .antigravity)
         if render { show() }
+    }
+
+    private func isStalePassiveReading(_ incoming: QuotaReading, comparedTo existing: QuotaReading) -> Bool {
+        if let oldWeekly = existing.window(minutes: 10_080),
+           let newWeekly = incoming.window(minutes: 10_080),
+           let oldReset = oldWeekly.resetsAt, let newReset = newWeekly.resetsAt {
+            if newReset < oldReset.addingTimeInterval(-60) {
+                return true
+            }
+            if abs(newReset.timeIntervalSince(oldReset)) <= 60 && newWeekly.remaining > oldWeekly.remaining + 0.05 {
+                return true
+            }
+        }
+        if let old5h = existing.window(minutes: 300),
+           let new5h = incoming.window(minutes: 300),
+           let oldReset = old5h.resetsAt, let newReset = new5h.resetsAt,
+           newReset < oldReset.addingTimeInterval(-60) {
+            return true
+        }
+        return false
     }
 
     private func mergePartialAntigravityWindows(_ incoming: QuotaReading, updatedAt: Date) -> QuotaReading {
@@ -151,9 +203,21 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     private func show() {
+        let minuteNow = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970 / 60) * 60)
         let sections = activeSources.map { source in
-            QuotaSection(title: source.title, windows: snapshots[source]?.displayableQuota?.windows ?? [],
-                         message: messages[source])
+            let snapshot = snapshots[source]
+            let windows = snapshot?.displayableQuota?.windows ?? []
+            let weeklyTrend: WeeklyTrendData? = windows.first(where: { $0.windowDurationMins == 10_080 }).map { weekly in
+                WeeklyTrendData(
+                    points: history.points(for: source.historyKey),
+                    currentRemaining: weekly.remaining,
+                    resetsAt: weekly.resetsAt,
+                    now: max(minuteNow, snapshot?.checkedAt ?? minuteNow),
+                    range: trendRange
+                )
+            }
+            return QuotaSection(title: source.title, windows: windows, weeklyTrend: weeklyTrend,
+                                message: messages[source])
         }
         if let contentSize = details.show(sections),
            popover.contentSize != contentSize {
@@ -245,6 +309,9 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if let data = try? JSONEncoder().encode(snapshot) {
             UserDefaults.standard.set(data, forKey: source.cacheKey)
         }
+        if let weekly = snapshot.quota.window(minutes: 10_080) {
+            history.record(sourceKey: source.historyKey, window: weekly, at: snapshot.checkedAt)
+        }
     }
 
     @objc private func didWake(_ notification: Notification) {
@@ -279,6 +346,8 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
     func popoverWillShow(_ notification: Notification) {
         antigravityWatcher?.checkNow()
+        _ = history.ingestAntigravityLog()
+        show()
         let clicks: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
         let outsideApp = NSEvent.addGlobalMonitorForEvents(matching: clicks) { [weak self] _ in
             self?.popover.performClose(nil)

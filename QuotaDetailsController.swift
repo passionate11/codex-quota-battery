@@ -3,12 +3,21 @@ import AppKit
 struct QuotaSection: Equatable {
     let title: String
     let windows: [QuotaWindow]
+    let weeklyTrend: WeeklyTrendData?
     let message: String?
+
+    init(title: String, windows: [QuotaWindow], weeklyTrend: WeeklyTrendData? = nil, message: String?) {
+        self.title = title
+        self.windows = windows
+        self.weeklyTrend = weeklyTrend
+        self.message = message
+    }
 }
 
 final class QuotaDetailsController: NSViewController {
     var refresh: (() -> Void)?
     var toggleCodex: ((Bool) -> Void)?
+    var selectTrendRange: ((WeeklyTrendRange) -> Void)?
     var isCodexEnabled = false {
         didSet {
             codexSwitch.state = isCodexEnabled ? .on : .off
@@ -26,7 +35,7 @@ final class QuotaDetailsController: NSViewController {
         }
     }
 
-    private let width: CGFloat = 286
+    private let width: CGFloat = 304
     private let margin: CGFloat = 16
     private let body = FlippedView()
     private let refreshButton = NSButton()
@@ -106,6 +115,14 @@ final class QuotaDetailsController: NSViewController {
             for window in section.windows {
                 addRow(for: window, frame: NSRect(x: 0, y: y, width: contentWidth, height: rowHeight))
                 y += rowHeight + 5
+            }
+            if let trend = section.weeklyTrend {
+                let trendHeight: CGFloat = 112
+                let trendView = WeeklyTrendView(frame: NSRect(x: 0, y: y + 4, width: contentWidth, height: trendHeight),
+                                                data: trend,
+                                                onSelectRange: { [weak self] range in self?.selectTrendRange?(range) })
+                body.addSubview(trendView)
+                y += trendHeight + 8
             }
             if let message = section.message {
                 let status = label(message, frame: NSRect(x: 0, y: y, width: contentWidth, height: 20),
@@ -244,5 +261,626 @@ private final class RefreshBackground: NSView {
     override func draw(_ dirtyRect: NSRect) {
         NSColor.labelColor.withAlphaComponent(0.055).setFill()
         NSBezierPath(ovalIn: bounds.insetBy(dx: 0.5, dy: 0.5)).fill()
+    }
+}
+
+private final class WeeklyTrendView: NSView {
+    private let titleLabel = NSTextField(labelWithString: "周水位")
+    private let rangeToggle: RangeToggleView
+    private let summaryLabel = NSTextField(labelWithString: "")
+    private let canvas: WeeklyBatteryCanvas
+    private let model: WeeklyBatteryModel
+
+    init(frame: NSRect, data: WeeklyTrendData, onSelectRange: @escaping (WeeklyTrendRange) -> Void) {
+        self.model = WeeklyBatteryModel(data: data)
+        self.rangeToggle = RangeToggleView(frame: NSRect(x: 44, y: 9, width: 60, height: 19),
+                                           selected: data.range,
+                                           onSelect: onSelectRange)
+        self.canvas = WeeklyBatteryCanvas(frame: NSRect(x: 0, y: 35, width: frame.width, height: 75), model: model)
+        super.init(frame: frame)
+
+        titleLabel.frame = NSRect(x: 0, y: 10.5, width: 42, height: 17)
+        titleLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        titleLabel.textColor = .labelColor
+        addSubview(titleLabel)
+
+        addSubview(rangeToggle)
+
+        summaryLabel.frame = NSRect(x: 108, y: 10.5, width: frame.width - 108, height: 17)
+        summaryLabel.font = .monospacedDigitSystemFont(ofSize: 11.5, weight: .medium)
+        summaryLabel.alignment = .right
+        summaryLabel.lineBreakMode = .byTruncatingHead
+        addSubview(summaryLabel)
+
+        addSubview(canvas)
+        applyDefaultHeader()
+
+        canvas.onHover = { [weak self] cell in
+            guard let self else { return }
+            if let cell {
+                self.applyHoverHeader(cell)
+            } else {
+                self.applyDefaultHeader()
+            }
+        }
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("WeeklyTrendView is created programmatically") }
+
+    override var isFlipped: Bool { true }
+
+    override func draw(_ dirtyRect: NSRect) {
+        NSColor.labelColor.withAlphaComponent(0.10).setFill()
+        NSRect(x: 0, y: 1, width: bounds.width, height: 0.75).fill()
+    }
+
+    private func applyDefaultHeader() {
+        summaryLabel.stringValue = model.summaryText
+        summaryLabel.textColor = model.isWarning ? .systemOrange : .secondaryLabelColor
+    }
+
+    private func applyHoverHeader(_ cell: WeeklyBatteryCell) {
+        switch cell.state {
+        case let .recorded(remaining, drop):
+            var text = "\(cell.hoverLabel) · 剩 \(Self.formatPercent(remaining))%"
+            if let drop, drop >= 0.05 {
+                let dropStr = drop < 1 ? String(format: "%.1f", drop) : "\(Int(drop.rounded()))"
+                text += " (-\(dropStr)%)"
+            }
+            summaryLabel.stringValue = text
+            summaryLabel.textColor = remaining < 20 ? .systemOrange : .labelColor
+        case .unrecorded:
+            summaryLabel.stringValue = "\(cell.hoverLabel) · 暂无记录"
+            summaryLabel.textColor = .secondaryLabelColor
+        case .future:
+            summaryLabel.stringValue = "\(cell.hoverLabel) · 未到"
+            summaryLabel.textColor = .secondaryLabelColor
+        }
+    }
+
+    private static func formatPercent(_ value: Double) -> String {
+        let clamped = min(100, max(0, value))
+        let rounded = (clamped * 10).rounded() / 10
+        if abs(rounded - rounded.rounded()) < 0.05 {
+            return "\(Int(rounded.rounded()))"
+        }
+        return String(format: "%.1f", rounded)
+    }
+}
+
+private final class RangeToggleView: NSView {
+    private var selected: WeeklyTrendRange
+    private let onSelect: (WeeklyTrendRange) -> Void
+
+    init(frame: NSRect, selected: WeeklyTrendRange, onSelect: @escaping (WeeklyTrendRange) -> Void) {
+        self.selected = selected
+        self.onSelect = onSelect
+        super.init(frame: frame)
+        setAccessibilityElement(true)
+        setAccessibilityRole(.radioGroup)
+        setAccessibilityLabel("切换 24 小时或 7 天水位视图")
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("RangeToggleView is created programmatically") }
+
+    override var isFlipped: Bool { true }
+
+    override func mouseUp(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(pt) else { return }
+        let chosen: WeeklyTrendRange = pt.x < bounds.midX ? .day : .week
+        guard chosen != selected else { return }
+        selected = chosen
+        needsDisplay = true
+        onSelect(chosen)
+    }
+
+    override func resetCursorRects() {
+        addCursorRect(bounds, cursor: .pointingHand)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        let trackFill = isDark
+            ? NSColor.white.withAlphaComponent(0.09)
+            : NSColor.black.withAlphaComponent(0.08)
+        trackFill.setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 5.5, yRadius: 5.5).fill()
+
+        let halfW = bounds.width / 2
+        let inset: CGFloat = 1.5
+        let activeX: CGFloat = selected == .day ? inset : halfW + 0.5
+        let activeW: CGFloat = halfW - inset - 0.5
+        let activeRect = NSRect(x: activeX, y: inset, width: activeW, height: bounds.height - inset * 2)
+
+        let activePath = NSBezierPath(roundedRect: activeRect, xRadius: 4, yRadius: 4)
+        NSGraphicsContext.saveGraphicsState()
+        let shadow = NSShadow()
+        shadow.shadowColor = NSColor.black.withAlphaComponent(isDark ? 0.35 : 0.14)
+        shadow.shadowBlurRadius = 2.0
+        shadow.shadowOffset = NSSize(width: 0, height: -0.5)
+        shadow.set()
+
+        let activeFill = isDark
+            ? NSColor.white.withAlphaComponent(0.24)
+            : NSColor.white.withAlphaComponent(0.84)
+        activeFill.setFill()
+        activePath.fill()
+        NSGraphicsContext.restoreGraphicsState()
+
+        if !isDark {
+            NSColor.black.withAlphaComponent(0.06).setStroke()
+            activePath.lineWidth = 0.5
+            activePath.stroke()
+        }
+
+        drawOption("24h", in: NSRect(x: 0, y: 0, width: halfW, height: bounds.height), active: selected == .day)
+        drawOption("7天", in: NSRect(x: halfW, y: 0, width: halfW, height: bounds.height), active: selected == .week)
+    }
+
+    private func drawOption(_ title: String, in rect: NSRect, active: Bool) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: active ? .semibold : .medium)
+        let color: NSColor = active ? .labelColor : .secondaryLabelColor
+        let attr = NSAttributedString(string: title, attributes: [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: style
+        ])
+        let sz = attr.size()
+        attr.draw(in: NSRect(x: rect.minX, y: rect.minY + (rect.height - sz.height) / 2 - 0.5,
+                             width: rect.width, height: sz.height))
+    }
+}
+
+private struct WeeklyBatteryCell {
+    enum State {
+        case recorded(remaining: Double, drop: Double?)
+        case unrecorded
+        case future
+    }
+
+    let axisLabel: String
+    let hoverLabel: String
+    let isCurrent: Bool
+    let state: State
+}
+
+private struct WeeklyBatteryModel {
+    static let cycleDuration: TimeInterval = 7 * 86_400
+
+    let cells: [WeeklyBatteryCell]
+    let cellGap: CGFloat
+    let summaryText: String
+    let isWarning: Bool
+
+    init(data: WeeklyTrendData) {
+        let now = data.now
+        let calendar = Calendar.current
+        let todayStart = calendar.startOfDay(for: now)
+
+        let windowStart: Date
+        let windowEnd: Date
+        let hasPacing: Bool
+        if let resetsAt = data.resetsAt, resetsAt > now.addingTimeInterval(-3_600) {
+            windowEnd = resetsAt
+            windowStart = resetsAt.addingTimeInterval(-Self.cycleDuration)
+            hasPacing = true
+        } else {
+            windowEnd = now
+            windowStart = now.addingTimeInterval(-Self.cycleDuration)
+            hasPacing = false
+        }
+
+        // Filter points to the active 7-day cycle
+        let minTs = windowStart.addingTimeInterval(-60)
+        let maxTs = max(now, windowEnd).addingTimeInterval(60)
+        var filtered = data.points.filter { point in
+            guard point.timestamp >= minTs, point.timestamp <= maxTs else { return false }
+            if let currentReset = data.resetsAt, let pointReset = point.resetsAt,
+               abs(pointReset.timeIntervalSince(currentReset)) > 21_600 {
+                return false
+            }
+            return true
+        }
+        filtered.sort { $0.timestamp < $1.timestamp }
+
+        // Trim any pre-reset samples if a > +25% reset jump occurred
+        if filtered.count >= 2 {
+            var cutIndex = 0
+            for i in 1..<filtered.count {
+                if filtered[i].remaining - filtered[i - 1].remaining > 25 {
+                    cutIndex = i
+                }
+            }
+            if cutIndex > 0 {
+                filtered = Array(filtered[cutIndex...])
+            }
+        }
+
+        let builtCells: [WeeklyBatteryCell]
+        let deltaLabelPrefix: String
+        let periodDrop: Double?
+        let hasBaselineBeforePeriod: Bool
+
+        switch data.range {
+        case .week:
+            self.cellGap = 6
+            deltaLabelPrefix = "今日"
+
+            let firstDay: Date
+            if hasPacing {
+                let cycleStartDay = calendar.startOfDay(for: windowStart)
+                let dayOffset = calendar.dateComponents([.day], from: cycleStartDay, to: todayStart).day ?? 0
+                if dayOffset >= 0 && dayOffset <= 6 {
+                    firstDay = cycleStartDay
+                } else {
+                    firstDay = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
+                }
+            } else {
+                firstDay = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? todayStart
+            }
+
+            var pointsByDay: [Date: [WeeklyQuotaPoint]] = [:]
+            for point in filtered {
+                let day = calendar.startOfDay(for: point.timestamp)
+                pointsByDay[day, default: []].append(point)
+            }
+
+            let dateFormatter = DateFormatter()
+            dateFormatter.dateFormat = "M/d"
+
+            var result: [WeeklyBatteryCell] = []
+            var previousRemaining: Double? = filtered.last { $0.timestamp < firstDay }?.remaining
+
+            for offset in 0..<7 {
+                let dayStart = calendar.date(byAdding: .day, value: offset, to: firstDay) ?? todayStart
+                let shortDate = dateFormatter.string(from: dayStart)
+                let isToday = calendar.isDate(dayStart, inSameDayAs: todayStart)
+                let axisLabel = isToday ? "今天" : shortDate
+                let hoverLabel = isToday ? "今天" : shortDate
+
+                if dayStart > todayStart {
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel,
+                                                    isCurrent: false, state: .future))
+                    continue
+                }
+
+                if isToday {
+                    let todayPoints = pointsByDay[dayStart] ?? []
+                    let baseline = previousRemaining ?? (todayPoints.count >= 2 ? todayPoints.first?.remaining : nil)
+                    let drop = baseline.map { max(0, $0 - data.currentRemaining) }
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: true,
+                                                    state: .recorded(remaining: data.currentRemaining, drop: drop)))
+                    previousRemaining = data.currentRemaining
+                } else if let dayPoints = pointsByDay[dayStart], let last = dayPoints.last {
+                    let baseline = previousRemaining ?? (dayPoints.count >= 2 ? dayPoints.first?.remaining : nil)
+                    let drop = baseline.map { max(0, $0 - last.remaining) }
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                                                    state: .recorded(remaining: last.remaining, drop: drop)))
+                    previousRemaining = last.remaining
+                } else if let carried = previousRemaining {
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                                                    state: .recorded(remaining: carried, drop: 0)))
+                } else {
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                                                    state: .unrecorded))
+                }
+            }
+            builtCells = result
+            hasBaselineBeforePeriod = filtered.contains { $0.timestamp <= todayStart }
+            if let todayCell = result.first(where: { $0.isCurrent }),
+               case let .recorded(_, drop) = todayCell.state {
+                periodDrop = drop
+            } else {
+                periodDrop = nil
+            }
+
+        case .day:
+            self.cellGap = 5
+            deltaLabelPrefix = "近24h"
+
+            // 8 clock-aligned 3-hour buckets ending at the current 3-hour slot
+            let currentHour = calendar.component(.hour, from: now)
+            let slotHour = (currentHour / 3) * 3
+            let currentSlotStart = calendar.date(bySettingHour: slotHour, minute: 0, second: 0, of: now) ?? now
+            let slotSeconds: TimeInterval = 3 * 3_600
+            let firstSlotStart = currentSlotStart.addingTimeInterval(-7 * slotSeconds)
+
+            var result: [WeeklyBatteryCell] = []
+            let baselineBefore24h = filtered.last { $0.timestamp < firstSlotStart }
+            var previousRemaining: Double? = baselineBefore24h?.remaining
+
+            for idx in 0..<8 {
+                let slotStart = firstSlotStart.addingTimeInterval(TimeInterval(idx) * slotSeconds)
+                let slotEnd = slotStart.addingTimeInterval(slotSeconds)
+                let isCurrent = idx == 7
+                let hour = calendar.component(.hour, from: slotStart)
+                let nextHour = (hour + 3) % 24
+                let axisLabel = isCurrent ? "现在" : String(format: "%02d", hour)
+                let hoverLabel = isCurrent
+                    ? String(format: "%02d时–现在", hour)
+                    : String(format: "%02d–%02d时", hour, nextHour)
+
+                let slotPoints = filtered.filter { $0.timestamp >= slotStart && $0.timestamp < slotEnd }
+
+                if isCurrent {
+                    let baseline = previousRemaining ?? (slotPoints.count >= 2 ? slotPoints.first?.remaining : nil)
+                    let drop = baseline.map { max(0, $0 - data.currentRemaining) }
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: true,
+                                                    state: .recorded(remaining: data.currentRemaining, drop: drop)))
+                    previousRemaining = data.currentRemaining
+                } else if let last = slotPoints.last {
+                    let baseline = previousRemaining ?? (slotPoints.count >= 2 ? slotPoints.first?.remaining : nil)
+                    let drop = baseline.map { max(0, $0 - last.remaining) }
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                                                    state: .recorded(remaining: last.remaining, drop: drop)))
+                    previousRemaining = last.remaining
+                } else if let carried = previousRemaining {
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                                                    state: .recorded(remaining: carried, drop: 0)))
+                } else {
+                    result.append(WeeklyBatteryCell(axisLabel: axisLabel, hoverLabel: hoverLabel, isCurrent: false,
+                                                    state: .unrecorded))
+                }
+            }
+            builtCells = result
+            hasBaselineBeforePeriod = baselineBefore24h != nil
+            let earliestIn24h = filtered.first { $0.timestamp >= firstSlotStart }
+            let periodBaseline = baselineBefore24h?.remaining ?? (filtered.count >= 2 ? earliestIn24h?.remaining : nil)
+            periodDrop = periodBaseline.map { max(0, $0 - data.currentRemaining) }
+        }
+
+        self.cells = builtCells
+
+        // Concise top-right summary: period drop + pacing vs even 7-day burn
+        var warning = data.currentRemaining < 20
+        var parts: [String] = []
+
+        if let drop = periodDrop {
+            if drop >= 0.05 {
+                let formatted = drop < 1 ? String(format: "%.1f", drop) : "\(Int(drop.rounded()))"
+                parts.append("\(deltaLabelPrefix) -\(formatted)%")
+            } else if hasBaselineBeforePeriod {
+                parts.append("\(deltaLabelPrefix) 0%")
+            }
+        }
+
+        if hasPacing {
+            let elapsed = min(1, max(0, now.timeIntervalSince(windowStart) / Self.cycleDuration))
+            let expectedRemaining = (1 - elapsed) * 100
+            let margin = data.currentRemaining - expectedRemaining
+            if elapsed < 0.02 && data.currentRemaining >= 95 {
+                parts.append("新周期")
+            } else if margin >= 5 {
+                parts.append("省 \(Int(margin.rounded()))%")
+            } else if margin <= -5 {
+                parts.append("偏快 \(Int((-margin).rounded()))%")
+                if margin <= -10 { warning = true }
+            } else {
+                parts.append("接近匀速")
+            }
+        }
+
+        self.summaryText = parts.isEmpty ? "自动记录中" : parts.joined(separator: " · ")
+        self.isWarning = warning
+    }
+}
+
+private final class WeeklyBatteryCanvas: NSView {
+    var onHover: ((WeeklyBatteryCell?) -> Void)?
+
+    private let model: WeeklyBatteryModel
+    private let cellHeight: CGFloat = 54
+    private var hoveredIndex: Int? {
+        didSet {
+            guard hoveredIndex != oldValue else { return }
+            needsDisplay = true
+            onHover?(hoveredIndex.map { model.cells[$0] })
+        }
+    }
+
+    init(frame: NSRect, model: WeeklyBatteryModel) {
+        self.model = model
+        super.init(frame: frame)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("WeeklyBatteryCanvas is created programmatically") }
+
+    override var isFlipped: Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        for area in trackingAreas { removeTrackingArea(area) }
+        let area = NSTrackingArea(rect: bounds,
+                                  options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
+                                  owner: self,
+                                  userInfo: nil)
+        addTrackingArea(area)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        updateHover(at: convert(event.locationInWindow, from: nil))
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        hoveredIndex = nil
+    }
+
+    private func cellRect(at index: Int) -> NSRect {
+        let count = CGFloat(max(1, model.cells.count))
+        let gap = model.cellGap
+        let cellW = (bounds.width - gap * (count - 1)) / count
+        return NSRect(x: CGFloat(index) * (cellW + gap), y: 2, width: cellW, height: cellHeight)
+    }
+
+    private func updateHover(at point: NSPoint) {
+        for index in model.cells.indices {
+            let rect = cellRect(at: index).insetBy(dx: -model.cellGap / 2, dy: -2)
+            if rect.contains(point) {
+                hoveredIndex = index
+                return
+            }
+        }
+        hoveredIndex = nil
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+
+        for (index, cell) in model.cells.enumerated() {
+            let box = cellRect(at: index)
+            let isHovered = hoveredIndex == index
+            let path = NSBezierPath(roundedRect: box, xRadius: 7, yRadius: 7)
+
+            switch cell.state {
+            case let .recorded(remaining, drop):
+                let isLow = remaining < 20
+                let hadBurn = (drop ?? 0) >= 0.05
+                let shellFill: NSColor = if isDark {
+                    NSColor.white.withAlphaComponent(cell.isCurrent ? 0.14 : (isHovered ? 0.14 : 0.08))
+                } else {
+                    NSColor.white.withAlphaComponent(cell.isCurrent ? 0.46 : (isHovered ? 0.44 : 0.30))
+                }
+                shellFill.setFill()
+                path.fill()
+
+                let waterTop: NSColor
+                let waterBottom: NSColor
+                if isLow {
+                    let topAlpha: CGFloat = cell.isCurrent ? 0.94 : (hadBurn ? 0.72 : 0.56)
+                    let botAlpha: CGFloat = cell.isCurrent ? 0.80 : (hadBurn ? 0.60 : 0.46)
+                    waterTop = NSColor.systemOrange.withAlphaComponent(topAlpha)
+                    waterBottom = NSColor.systemOrange.withAlphaComponent(botAlpha)
+                } else if isDark {
+                    let topAlpha: CGFloat = cell.isCurrent ? 0.90 : (hadBurn ? 0.52 : 0.36)
+                    let botAlpha: CGFloat = cell.isCurrent ? 0.76 : (hadBurn ? 0.40 : 0.28)
+                    waterTop = NSColor.white.withAlphaComponent(topAlpha)
+                    waterBottom = NSColor.white.withAlphaComponent(botAlpha)
+                } else {
+                    let topAlpha: CGFloat = cell.isCurrent ? 0.84 : (hadBurn ? 0.54 : 0.36)
+                    let botAlpha: CGFloat = cell.isCurrent ? 0.72 : (hadBurn ? 0.44 : 0.28)
+                    waterTop = NSColor.black.withAlphaComponent(topAlpha)
+                    waterBottom = NSColor.black.withAlphaComponent(botAlpha)
+                }
+
+                let clamped = min(100, max(0, remaining))
+                let fillH = clamped > 0 ? max(5, box.height * CGFloat(clamped / 100)) : 0
+                if fillH > 0 {
+                    let fillRect = NSRect(x: box.minX, y: box.maxY - fillH, width: box.width, height: fillH)
+                    NSGraphicsContext.saveGraphicsState()
+                    path.addClip()
+                    if let gradient = NSGradient(starting: waterTop, ending: waterBottom) {
+                        gradient.draw(in: fillRect, angle: 90)
+                    } else {
+                        waterTop.setFill()
+                        fillRect.fill()
+                    }
+                    // Crisp subtle waterline sheen when partially filled
+                    if clamped < 97 && fillH >= 6 {
+                        let sheen = isDark
+                            ? NSColor.white.withAlphaComponent(cell.isCurrent ? 0.35 : 0.22)
+                            : NSColor.white.withAlphaComponent(cell.isCurrent ? 0.22 : 0.30)
+                        sheen.setFill()
+                        NSRect(x: fillRect.minX, y: fillRect.minY, width: fillRect.width, height: 1.0).fill()
+                    }
+                    NSGraphicsContext.restoreGraphicsState()
+                }
+
+                let borderColor: NSColor
+                let borderWidth: CGFloat
+                if cell.isCurrent || isHovered {
+                    borderColor = if isLow {
+                        NSColor.systemOrange
+                    } else if isDark {
+                        NSColor.white.withAlphaComponent(cell.isCurrent ? 0.90 : 0.52)
+                    } else {
+                        NSColor.black.withAlphaComponent(cell.isCurrent ? 0.84 : 0.46)
+                    }
+                    borderWidth = cell.isCurrent ? 1.25 : 1.0
+                } else {
+                    borderColor = NSColor.labelColor.withAlphaComponent(0.11)
+                    borderWidth = 0.6
+                }
+                borderColor.setStroke()
+                let borderPath = NSBezierPath(roundedRect: box.insetBy(dx: 0.6, dy: 0.6), xRadius: 6.4, yRadius: 6.4)
+                borderPath.lineWidth = borderWidth
+                borderPath.stroke()
+
+                // High-contrast percentage number inside cell
+                let insideFill = fillH >= 20
+                let numColor: NSColor
+                if insideFill {
+                    if isLow {
+                        numColor = NSColor.white.withAlphaComponent(0.96)
+                    } else if isDark {
+                        numColor = cell.isCurrent
+                            ? NSColor(calibratedWhite: 0.08, alpha: 0.95)
+                            : NSColor.white.withAlphaComponent(0.95)
+                    } else {
+                        numColor = NSColor.white.withAlphaComponent(0.96)
+                    }
+                } else {
+                    numColor = isLow ? .systemOrange : .labelColor
+                }
+
+                let numY: CGFloat = insideFill ? (box.maxY - 17.5) : (box.minY + (box.height - fillH - 13) / 2)
+                drawCenteredText("\(Int(clamped.rounded()))",
+                                 in: NSRect(x: box.minX, y: numY, width: box.width, height: 14),
+                                 font: .monospacedDigitSystemFont(ofSize: 10.5, weight: .bold),
+                                 color: numColor)
+
+            case .unrecorded:
+                let fill = isDark
+                    ? NSColor.white.withAlphaComponent(isHovered ? 0.09 : 0.05)
+                    : NSColor.black.withAlphaComponent(isHovered ? 0.09 : 0.055)
+                fill.setFill()
+                path.fill()
+                drawCenteredText("–",
+                                 in: NSRect(x: box.minX, y: box.midY - 7, width: box.width, height: 14),
+                                 font: .systemFont(ofSize: 11, weight: .medium),
+                                 color: NSColor.labelColor.withAlphaComponent(0.28))
+
+            case .future:
+                let fill = isDark
+                    ? NSColor.white.withAlphaComponent(isHovered ? 0.06 : 0.03)
+                    : NSColor.black.withAlphaComponent(isHovered ? 0.07 : 0.04)
+                fill.setFill()
+                path.fill()
+
+                let dashed = NSBezierPath(roundedRect: box.insetBy(dx: 0.5, dy: 0.5), xRadius: 6.5, yRadius: 6.5)
+                dashed.setLineDash([2.5, 2.5], count: 2, phase: 0)
+                NSColor.labelColor.withAlphaComponent(isHovered ? 0.34 : 0.20).setStroke()
+                dashed.lineWidth = 0.75
+                dashed.stroke()
+            }
+
+            let labelColor: NSColor = (cell.isCurrent || isHovered) ? .labelColor : .secondaryLabelColor
+            let labelWeight: NSFont.Weight = cell.isCurrent ? .bold : .regular
+            drawCenteredText(cell.axisLabel,
+                             in: NSRect(x: box.minX - 2, y: box.maxY + 4.5, width: box.width + 4, height: 14),
+                             font: .monospacedDigitSystemFont(ofSize: 9.5, weight: labelWeight),
+                             color: labelColor)
+        }
+    }
+
+    private func drawCenteredText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        let attr = NSAttributedString(string: text, attributes: [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: style
+        ])
+        attr.draw(in: rect)
     }
 }

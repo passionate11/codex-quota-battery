@@ -20,6 +20,6 @@ if [ -f "$swift_include/module.modulemap" ] && [ -f "$swift_include/bridging.mod
 fi
 sdk=$(xcrun --sdk macosx --show-sdk-path)
 "$swiftc" "$@" -sdk "$sdk" -target "$(uname -m)-apple-macosx14.0" \
-    -O CodexQuota.swift AntigravityQuota.swift QuotaDetailsController.swift main.swift -o "$app/Contents/MacOS/CodexQuotaBattery"
+    -O CodexQuota.swift AntigravityQuota.swift QuotaHistory.swift QuotaDetailsController.swift main.swift -o "$app/Contents/MacOS/CodexQuotaBattery"
 codesign --force --sign - "$app"
 printf '%s\n' "$app"

@@ -8,6 +8,7 @@ set -u
 
 CACHE_DIR="${HOME}/Library/Application Support/local.codex-quota-battery"
 CACHE_FILE="${CACHE_DIR}/antigravity-statusline.json"
+HISTORY_FILE="${CACHE_DIR}/antigravity-history.jsonl"
 HEARTBEAT_SECONDS=60
 
 JQ_BIN=""
@@ -128,16 +129,51 @@ NEW_JSON=$(printf '%s\n' "$PARSED" | sed -n '1p')
 META_LINE=$(printf '%s\n' "$PARSED" | sed -n '2p')
 [ -n "$NEW_JSON" ] || exit 0
 
-# 1) Sync cache file for menu bar app (atomic write, deduped)
+# 1) Sync cache file for menu bar app (atomic write, deduped) + append passive change log
 SHOULD_WRITE=1
+CONTENT_CHANGED=1
+OLD_JSON=""
+NOW=$(date +%s 2>/dev/null || echo 0)
 if [ -f "$CACHE_FILE" ]; then
     OLD_JSON=$(cat "$CACHE_FILE" 2>/dev/null || true)
     if [ "$NEW_JSON" = "$OLD_JSON" ]; then
-        NOW=$(date +%s 2>/dev/null || echo 0)
+        CONTENT_CHANGED=0
         MTIME=$(stat -f %m "$CACHE_FILE" 2>/dev/null || echo 0)
         if [ $((NOW - MTIME)) -lt "$HEARTBEAT_SECONDS" ]; then
             SHOULD_WRITE=0
         fi
+    fi
+fi
+
+# Ignore stale readings emitted by other older/idle agy terminals
+if [ "$CONTENT_CHANGED" -eq 1 ] && [ -n "$OLD_JSON" ] && [ -n "$JQ_BIN" ]; then
+    IS_STALE=$("$JQ_BIN" -nr --argjson old "$OLD_JSON" --argjson new "$NEW_JSON" '
+        ($old.quota["gemini-weekly"] // {}) as $ow |
+        ($new.quota["gemini-weekly"] // {}) as $nw |
+        ($old.quota["gemini-5h"] // {}) as $o5 |
+        ($new.quota["gemini-5h"] // {}) as $n5 |
+        if ($ow.reset_time != null and $nw.reset_time != null
+            and ($ow.reset_time | startswith("1970-01-01") | not)
+            and ($nw.reset_time | startswith("1970-01-01") | not)
+            and $nw.reset_time < $ow.reset_time) then
+            1
+        elif ($ow.reset_time != null and $ow.reset_time == $nw.reset_time
+              and ($ow.remaining_fraction | type) == "number"
+              and ($nw.remaining_fraction | type) == "number"
+              and $nw.remaining_fraction > ($ow.remaining_fraction + 0.0005)) then
+            1
+        elif ($o5.reset_time != null and $n5.reset_time != null
+              and ($o5.reset_time | startswith("1970-01-01") | not)
+              and ($n5.reset_time | startswith("1970-01-01") | not)
+              and $n5.reset_time < $o5.reset_time) then
+            1
+        else
+            0
+        end
+    ' 2>/dev/null || echo 0)
+    if [ "$IS_STALE" = "1" ]; then
+        SHOULD_WRITE=0
+        CONTENT_CHANGED=0
     fi
 fi
 
@@ -149,6 +185,11 @@ if [ "$SHOULD_WRITE" -eq 1 ]; then
     else
         rm -f "$TMP_FILE" 2>/dev/null
     fi
+fi
+
+if [ "$CONTENT_CHANGED" -eq 1 ] && [ "$NOW" -gt 0 ]; then
+    mkdir -p "$CACHE_DIR" 2>/dev/null || true
+    printf '{"ts":%s,%s\n' "$NOW" "${NEW_JSON#\{}" >> "$HISTORY_FILE" 2>/dev/null || true
 fi
 
 # 2) Render compact quota line inside agy TUI
