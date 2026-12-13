@@ -33,6 +33,8 @@ enum QuotaCLI {
     static let home = FileManager.default.homeDirectoryForCurrentUser
     static let paths = [home.appendingPathComponent(".local/bin").path, "/opt/homebrew/bin",
                         "/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    private static let processLock = NSLock()
+    private static var activeProcesses: [ObjectIdentifier: Process] = [:]
 
     static func executable(named name: String) throws -> URL {
         for path in paths {
@@ -40,6 +42,47 @@ enum QuotaCLI {
             if FileManager.default.isExecutableFile(atPath: executable.path) { return executable }
         }
         throw QuotaError.cliMissing
+    }
+
+    static func registerProcess(_ process: Process) {
+        processLock.lock()
+        activeProcesses[ObjectIdentifier(process)] = process
+        processLock.unlock()
+    }
+
+    static func unregisterProcess(_ process: Process) {
+        processLock.lock()
+        activeProcesses.removeValue(forKey: ObjectIdentifier(process))
+        processLock.unlock()
+    }
+
+    static func terminateAllProcesses() {
+        processLock.lock()
+        let processes = Array(activeProcesses.values)
+        activeProcesses.removeAll()
+        processLock.unlock()
+        for process in processes {
+            stopProcess(process)
+        }
+    }
+
+    static func stopProcess(_ process: Process) {
+        guard process.isRunning else { return }
+        process.terminate()
+        for _ in 0..<10 {
+            guard process.isRunning else { return }
+            usleep(20_000)
+        }
+        if process.isRunning {
+            let pid = process.processIdentifier
+            if pid > 0 {
+                _ = kill(pid, SIGKILL)
+                for _ in 0..<5 {
+                    guard process.isRunning else { return }
+                    usleep(20_000)
+                }
+            }
+        }
     }
 }
 
@@ -80,10 +123,14 @@ enum CodexQuota {
         let writer = input.fileHandleForWriting
         let reader = output.fileHandleForReading
         try server.run()
+        QuotaCLI.registerProcess(server)
+        try? input.fileHandleForReading.close()
+        try? output.fileHandleForWriting.close()
         defer {
             try? writer.close()
             try? reader.close()
-            if server.isRunning { server.terminate() }
+            QuotaCLI.stopProcess(server)
+            QuotaCLI.unregisterProcess(server)
         }
 
         let connection = RPCConnection(writer: writer, reader: reader)
@@ -146,7 +193,9 @@ private final class RPCConnection {
     private let writer: FileHandle
     private let reader: FileHandle
     private let deadline = ProcessInfo.processInfo.systemUptime + 15
+    private let decoder = JSONDecoder()
     private var buffer = Data()
+    private var chunk = [UInt8](repeating: 0, count: 16_384)
 
     init(writer: FileHandle, reader: FileHandle) {
         self.writer = writer
@@ -160,11 +209,9 @@ private final class RPCConnection {
     }
 
     func response(id: Int) throws -> Data {
-        let decoder = JSONDecoder()
-        var chunk = [UInt8](repeating: 0, count: 16_384)
         while ProcessInfo.processInfo.systemUptime < deadline {
             if let newline = buffer.firstIndex(of: 0x0a) {
-                let line = buffer.prefix(upTo: newline)
+                let line = Data(buffer.prefix(upTo: newline))
                 buffer.removeSubrange(...newline)
                 if let message = try? decoder.decode(Message.self, from: line), message.id == id {
                     return line

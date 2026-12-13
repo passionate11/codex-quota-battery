@@ -45,13 +45,22 @@ final class QuotaDetailsController: NSViewController {
         }
     }
 
+    private static let clockImage = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
+    private static let rightAlignedStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .right
+        return style
+    }()
+    private static let percentIntFont = NSFont.monospacedDigitSystemFont(ofSize: 19.5, weight: .semibold)
+    private static let percentSymbolFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium)
+
     private let width: CGFloat = 316
     private let margin: CGFloat = 14
     private let body = FlippedView()
     private let refreshBackground = RefreshBackground()
     private let refreshButton = HoverIconButton()
     private let refreshIndicator = NSProgressIndicator()
-    private let codexIcon = NSImageView()
+    private let codexIcon = ServiceIconView(frame: .zero, kind: .codex)
     private let codexLabel = NSTextField(labelWithString: "显示 Codex (GPT)")
     private let codexSwitch = NSSwitch()
     private var displayedSections: [QuotaSection] = []
@@ -81,20 +90,20 @@ final class QuotaDetailsController: NSViewController {
         refreshButton.onHoverChanged = { [weak self] hovered in
             self?.refreshBackground.isHovered = hovered
         }
+        refreshButton.isHidden = isRefreshing
         view.addSubview(refreshButton)
 
         refreshIndicator.style = .spinning
         refreshIndicator.controlSize = .small
-        refreshIndicator.isHidden = true
+        refreshIndicator.isHidden = !isRefreshing
+        if isRefreshing {
+            refreshIndicator.startAnimation(nil)
+        }
         refreshIndicator.frame = refreshFrame.insetBy(dx: 5, dy: 5)
         refreshIndicator.setAccessibilityLabel("正在刷新额度")
         view.addSubview(refreshIndicator)
         view.addSubview(body)
 
-        codexIcon.image = NSImage(systemSymbolName: "terminal", accessibilityDescription: nil)?
-            .withSymbolConfiguration(.init(pointSize: 11, weight: .medium))
-        codexIcon.contentTintColor = .secondaryLabelColor
-        codexIcon.setAccessibilityElement(false)
         view.addSubview(codexIcon)
 
         codexLabel.font = .systemFont(ofSize: 12, weight: .medium)
@@ -131,7 +140,7 @@ final class QuotaDetailsController: NSViewController {
         let switchSize = codexSwitch.fittingSize
         let footerHeight = max(20, ceil(switchSize.height))
         let footerY = body.frame.maxY + 11
-        codexIcon.frame = NSRect(x: margin + 3, y: footerY + (footerHeight - 13) / 2, width: 14, height: 13)
+        codexIcon.frame = NSRect(x: margin + 3, y: footerY + (footerHeight - 13) / 2, width: 13, height: 13)
         codexLabel.frame = NSRect(x: margin + 22, y: footerY + (footerHeight - 17) / 2,
                                   width: cardWidth - switchSize.width - 28, height: 17)
         codexSwitch.frame = NSRect(x: width - margin - 2 - switchSize.width,
@@ -220,7 +229,7 @@ final class QuotaDetailsController: NSViewController {
                                         pacingRemaining: pacingRemaining)
 
         let clock = NSImageView(frame: NSRect(x: 0, y: 44, width: 11.5, height: 11.5))
-        clock.image = NSImage(systemSymbolName: "clock", accessibilityDescription: nil)
+        clock.image = Self.clockImage
         clock.contentTintColor = .secondaryLabelColor
         clock.setAccessibilityElement(false)
         let paceWidth: CGFloat = pacingRemaining == nil ? 0 : 88
@@ -243,17 +252,15 @@ final class QuotaDetailsController: NSViewController {
     }
 
     private static func formattedPercent(_ value: Int, isLow: Bool) -> NSAttributedString {
-        let style = NSMutableParagraphStyle()
-        style.alignment = .right
         let result = NSMutableAttributedString(string: "\(value)", attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 19.5, weight: .semibold),
+            .font: percentIntFont,
             .foregroundColor: isLow ? NSColor.systemOrange : NSColor.labelColor,
-            .paragraphStyle: style
+            .paragraphStyle: rightAlignedStyle
         ])
         result.append(NSAttributedString(string: "%", attributes: [
-            .font: NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .medium),
+            .font: percentSymbolFont,
             .foregroundColor: isLow ? NSColor.systemOrange.withAlphaComponent(0.85) : NSColor.secondaryLabelColor,
-            .paragraphStyle: style
+            .paragraphStyle: rightAlignedStyle
         ]))
         return result
     }
@@ -269,6 +276,7 @@ final class QuotaDetailsController: NSViewController {
         super.viewDidAppear()
         updateCountdowns()
         let timer = Timer(timeInterval: 1, target: self, selector: #selector(updateCountdowns), userInfo: nil, repeats: true)
+        timer.tolerance = 0.25
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
     }
@@ -421,6 +429,7 @@ private final class ServiceIconView: NSView {
     init(frame: NSRect, kind: QuotaSection.IconKind) {
         self.kind = kind
         super.init(frame: frame)
+        setAccessibilityElement(false)
     }
 
     @available(*, unavailable)
@@ -429,28 +438,9 @@ private final class ServiceIconView: NSView {
     override func draw(_ dirtyRect: NSRect) {
         switch kind {
         case .antigravity:
-            let scaleX = bounds.width / 16.0
-            let scaleY = bounds.height / 14.0
-            let scale = min(scaleX, scaleY)
-            let ox = (bounds.width - 16 * scale) / 2
-            let oy = (bounds.height - 14 * scale) / 2
-            func pt(_ dx: CGFloat, _ dy: CGFloat) -> NSPoint { NSPoint(x: ox + dx * scale, y: oy + dy * scale) }
-            let mark = NSBezierPath()
-            mark.move(to: pt(0, 0))
-            mark.curve(to: pt(8, 14), controlPoint1: pt(3.6, 3.6), controlPoint2: pt(3.2, 14))
-            mark.curve(to: pt(16, 0), controlPoint1: pt(12.8, 14), controlPoint2: pt(12.4, 3.6))
-            mark.curve(to: pt(8, 6.4), controlPoint1: pt(12.4, 0), controlPoint2: pt(11.6, 6.4))
-            mark.curve(to: pt(0, 0), controlPoint1: pt(4.4, 6.4), controlPoint2: pt(3.6, 0))
-            mark.close()
-            NSColor.secondaryLabelColor.setFill()
-            mark.fill()
+            BrandIcons.drawAntigravity(in: bounds, color: .secondaryLabelColor)
         case .codex:
-            if let img = NSImage(systemSymbolName: "terminal.fill", accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: 10.5, weight: .semibold).applying(.init(paletteColors: [.secondaryLabelColor]))) {
-                let sz = img.size
-                img.draw(in: NSRect(x: (bounds.width - sz.width) / 2, y: (bounds.height - sz.height) / 2,
-                                    width: sz.width, height: sz.height))
-            }
+            BrandIcons.drawCodex(in: bounds, color: .secondaryLabelColor)
         }
     }
 }
@@ -592,6 +582,14 @@ private final class WeeklyTrendView: NSView {
 }
 
 private final class RangeToggleView: NSView {
+    private static let centeredStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        return style
+    }()
+    private static let activeFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+    private static let inactiveFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+
     private var selected: WeeklyTrendRange
     private let onSelect: (WeeklyTrendRange) -> Void
 
@@ -664,14 +662,12 @@ private final class RangeToggleView: NSView {
     }
 
     private func drawOption(_ title: String, in rect: NSRect, active: Bool) {
-        let style = NSMutableParagraphStyle()
-        style.alignment = .center
-        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: active ? .semibold : .medium)
+        let font = active ? Self.activeFont : Self.inactiveFont
         let color: NSColor = active ? .labelColor : .secondaryLabelColor
         let attr = NSAttributedString(string: title, attributes: [
             .font: font,
             .foregroundColor: color,
-            .paragraphStyle: style
+            .paragraphStyle: Self.centeredStyle
         ])
         let sz = attr.size()
         attr.draw(in: NSRect(x: rect.minX, y: rect.minY + (rect.height - sz.height) / 2 - 0.5,
@@ -695,6 +691,11 @@ private struct WeeklyBatteryCell {
 
 private struct WeeklyBatteryModel {
     static let cycleDuration: TimeInterval = 7 * 86_400
+    private static let shortDateFormatter: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "M/d"
+        return f
+    }()
 
     let cells: [WeeklyBatteryCell]
     let cellGap: CGFloat
@@ -730,7 +731,16 @@ private struct WeeklyBatteryModel {
             }
             return true
         }
-        filtered.sort { $0.timestamp < $1.timestamp }
+        if filtered.count >= 2 {
+            var isSorted = true
+            for i in 1..<filtered.count where filtered[i].timestamp < filtered[i - 1].timestamp {
+                isSorted = false
+                break
+            }
+            if !isSorted {
+                filtered.sort { $0.timestamp < $1.timestamp }
+            }
+        }
 
         // Trim any pre-reset samples if a > +25% reset jump occurred
         if filtered.count >= 2 {
@@ -780,16 +790,13 @@ private struct WeeklyBatteryModel {
                 pointsByDay[day, default: []].append(point)
             }
 
-            let dateFormatter = DateFormatter()
-            dateFormatter.dateFormat = "M/d"
-
             var result: [WeeklyBatteryCell] = []
             var previousRemaining: Double? = filtered.last { $0.timestamp < firstDay }?.remaining
 
             for offset in 0..<7 {
                 let dayStart = calendar.date(byAdding: .day, value: offset, to: firstDay) ?? todayStart
                 let dayEnd = calendar.date(byAdding: .day, value: 1, to: dayStart) ?? dayStart.addingTimeInterval(86_400)
-                let shortDate = dateFormatter.string(from: dayStart)
+                let shortDate = Self.shortDateFormatter.string(from: dayStart)
                 let isToday = calendar.isDate(dayStart, inSameDayAs: todayStart)
                 let axisLabel = isToday ? "今天" : shortDate
                 let hoverLabel = isToday ? "今天" : shortDate
@@ -827,7 +834,7 @@ private struct WeeklyBatteryModel {
                 }
             }
             builtCells = result
-            hasBaselineBeforePeriod = filtered.contains { $0.timestamp <= todayStart }
+            hasBaselineBeforePeriod = filtered.first.map { $0.timestamp <= todayStart } ?? false
             if let todayCell = result.first(where: { $0.isCurrent }),
                case let .recorded(_, drop) = todayCell.state {
                 periodDrop = drop
@@ -845,9 +852,25 @@ private struct WeeklyBatteryModel {
             let currentSlotStart = calendar.date(bySettingHour: slotHour, minute: 0, second: 0, of: now) ?? now
             let slotSeconds: TimeInterval = 3 * 3_600
             let firstSlotStart = currentSlotStart.addingTimeInterval(-7 * slotSeconds)
+            let totalWindowEnd = firstSlotStart.addingTimeInterval(8 * slotSeconds)
+
+            var buckets = Array(repeating: [WeeklyQuotaPoint](), count: 8)
+            var baselineBefore24h: WeeklyQuotaPoint?
+            var earliestIn24h: WeeklyQuotaPoint?
+            for point in filtered {
+                if point.timestamp < firstSlotStart {
+                    baselineBefore24h = point
+                } else if point.timestamp < totalWindowEnd {
+                    if earliestIn24h == nil { earliestIn24h = point }
+                    let idx = Int(point.timestamp.timeIntervalSince(firstSlotStart) / slotSeconds)
+                    if idx >= 0 && idx < 8 {
+                        buckets[idx].append(point)
+                    }
+                }
+            }
 
             var result: [WeeklyBatteryCell] = []
-            let baselineBefore24h = filtered.last { $0.timestamp < firstSlotStart }
+            result.reserveCapacity(8)
             var previousRemaining: Double? = baselineBefore24h?.remaining
 
             for idx in 0..<8 {
@@ -862,7 +885,7 @@ private struct WeeklyBatteryModel {
                     : String(format: "%02d–%02d时", hour, nextHour)
                 let expected = expectedAt(isCurrent ? now : slotEnd)
 
-                let slotPoints = filtered.filter { $0.timestamp >= slotStart && $0.timestamp < slotEnd }
+                let slotPoints = buckets[idx]
 
                 if isCurrent {
                     let baseline = previousRemaining ?? (slotPoints.count >= 2 ? slotPoints.first?.remaining : nil)
@@ -889,7 +912,6 @@ private struct WeeklyBatteryModel {
             }
             builtCells = result
             hasBaselineBeforePeriod = baselineBefore24h != nil
-            let earliestIn24h = filtered.first { $0.timestamp >= firstSlotStart }
             let periodBaseline = baselineBefore24h?.remaining ?? (filtered.count >= 2 ? earliestIn24h?.remaining : nil)
             periodDrop = periodBaseline.map { max(0, $0 - data.currentRemaining) }
         }
@@ -931,6 +953,16 @@ private struct WeeklyBatteryModel {
 }
 
 private final class WeeklyBatteryCanvas: NSView {
+    private static let centeredStyle: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.alignment = .center
+        return style
+    }()
+    private static let digitFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .bold)
+    private static let dashFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+    private static let axisBoldFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .bold)
+    private static let axisRegularFont = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .regular)
+
     var onHover: ((WeeklyBatteryCell?) -> Void)?
 
     private let model: WeeklyBatteryModel
@@ -1103,7 +1135,7 @@ private final class WeeklyBatteryCanvas: NSView {
 
                 drawCenteredText("\(Int(clamped.rounded()))",
                                  in: numRect,
-                                 font: .monospacedDigitSystemFont(ofSize: 10.5, weight: .bold),
+                                 font: Self.digitFont,
                                  color: numColor)
 
             case .unrecorded:
@@ -1118,7 +1150,7 @@ private final class WeeklyBatteryCanvas: NSView {
                 } else {
                     drawCenteredText("–",
                                      in: NSRect(x: box.minX, y: box.midY - 7, width: box.width, height: 14),
-                                     font: .systemFont(ofSize: 11, weight: .medium),
+                                     font: Self.dashFont,
                                      color: NSColor.labelColor.withAlphaComponent(0.28))
                 }
 
@@ -1142,10 +1174,9 @@ private final class WeeklyBatteryCanvas: NSView {
             }
 
             let labelColor: NSColor = (cell.isCurrent || isHovered) ? .labelColor : .secondaryLabelColor
-            let labelWeight: NSFont.Weight = cell.isCurrent ? .bold : .regular
             drawCenteredText(cell.axisLabel,
                              in: NSRect(x: box.minX - 2, y: box.maxY + 4.5, width: box.width + 4, height: 14),
-                             font: .monospacedDigitSystemFont(ofSize: 9.5, weight: labelWeight),
+                             font: cell.isCurrent ? Self.axisBoldFont : Self.axisRegularFont,
                              color: labelColor)
         }
     }
@@ -1201,12 +1232,10 @@ private final class WeeklyBatteryCanvas: NSView {
     }
 
     private func drawCenteredText(_ text: String, in rect: NSRect, font: NSFont, color: NSColor) {
-        let style = NSMutableParagraphStyle()
-        style.alignment = .center
         let attr = NSAttributedString(string: text, attributes: [
             .font: font,
             .foregroundColor: color,
-            .paragraphStyle: style
+            .paragraphStyle: Self.centeredStyle
         ])
         attr.draw(in: rect)
     }

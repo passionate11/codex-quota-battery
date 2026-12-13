@@ -9,7 +9,10 @@ set -u
 CACHE_DIR="${HOME}/Library/Application Support/local.codex-quota-battery"
 CACHE_FILE="${CACHE_DIR}/antigravity-statusline.json"
 HISTORY_FILE="${CACHE_DIR}/antigravity-history.jsonl"
+LOCK_DIR="${CACHE_DIR}/.sync.lock"
 HEARTBEAT_SECONDS=60
+MAX_HISTORY_BYTES=131072
+TRIM_HISTORY_LINES=250
 
 JQ_BIN=""
 for candidate in /opt/homebrew/bin/jq /usr/local/bin/jq /usr/bin/jq; do
@@ -34,8 +37,8 @@ parse_input() {
                 if (.reset_in_seconds | type) == "number" and .reset_in_seconds > 0 then
                     (.reset_in_seconds | floor)
                 elif (.reset_time | type) == "string" and .reset_time != "" and (.reset_time | startswith("1970-01-01") | not) then
-                    (((.reset_time | sub("\\.[0-9]+Z$"; "Z") | fromdateiso8601) - now) | floor)
-                    | if . > 0 then . else 0 end
+                    ((.reset_time | sub("(\\.[0-9]+)?(\\+00:00|Z)$"; "Z") | (try fromdateiso8601 catch null)) as $t
+                     | if $t != null and $t > now then (($t - now) | floor) else 0 end)
                 else 0 end;
             (.quota // empty) as $q
             | select(($q | type) == "object" and ($q | length) > 0)
@@ -56,6 +59,7 @@ parse_input() {
               ),
               (
                 [
+                  (now | floor),
                   ($q["gemini-5h"] // {} | clamp_pct),
                   ($q["gemini-5h"] // {} | reset_secs),
                   ($q["gemini-weekly"] // {} | clamp_pct),
@@ -116,7 +120,7 @@ p5p, p5s = bucket_vals("3p-5h")
 pwp, pws = bucket_vals("3p-weekly")
 model = payload.get("model") or {}
 mname = str(model.get("display_name") or model.get("id") or "").replace("\t", " ").replace("\n", " ")
-print(f"{g5p}\t{g5s}\t{gwp}\t{gws}\t{p5p}\t{p5s}\t{pwp}\t{pws}\t{mname}")
+print(f"{int(now)}\t{g5p}\t{g5s}\t{gwp}\t{gws}\t{p5p}\t{p5s}\t{pwp}\t{pws}\t{mname}")
 ' 2>/dev/null
         return $?
     fi
@@ -125,149 +129,270 @@ print(f"{g5p}\t{g5s}\t{gwp}\t{gws}\t{p5p}\t{p5s}\t{pwp}\t{pws}\t{mname}")
 }
 
 PARSED=$(parse_input) || exit 0
-NEW_JSON=$(printf '%s\n' "$PARSED" | sed -n '1p')
-META_LINE=$(printf '%s\n' "$PARSED" | sed -n '2p')
+NL='
+'
+case "$PARSED" in
+    *"$NL"*)
+        NEW_JSON=${PARSED%%"$NL"*}
+        META_LINE=${PARSED#*"$NL"}
+        ;;
+    *)
+        NEW_JSON="$PARSED"
+        META_LINE=""
+        ;;
+esac
 [ -n "$NEW_JSON" ] || exit 0
 
-# 1) Sync cache file for menu bar app (atomic write, deduped) + append passive change log
-SHOULD_WRITE=1
-CONTENT_CHANGED=1
+NOW=0; G5P=-1; G5S=0; GWP=-1; GWS=0; P5P=-1; P5S=0; PWP=-1; PWS=0; MODEL=""
+IFS='	' read -r NOW G5P G5S GWP GWS P5P P5S PWP PWS MODEL <<EOF
+$META_LINE
+EOF
+case "$NOW" in
+    ''|*[!0-9]*) NOW=$(date +%s 2>/dev/null || echo 0) ;;
+esac
+
+# 1) Sync cache file for menu bar app (atomic write, deduped) + append passive weekly change log
+# Fast lock-free check for the common unchanged-within-heartbeat hot path
+NEED_SYNC=1
 OLD_JSON=""
-NOW=$(date +%s 2>/dev/null || echo 0)
-if [ -f "$CACHE_FILE" ]; then
-    OLD_JSON=$(cat "$CACHE_FILE" 2>/dev/null || true)
+if [ -r "$CACHE_FILE" ]; then
+    IFS= read -r OLD_JSON < "$CACHE_FILE" 2>/dev/null || OLD_JSON=""
     if [ "$NEW_JSON" = "$OLD_JSON" ]; then
-        CONTENT_CHANGED=0
         MTIME=$(stat -f %m "$CACHE_FILE" 2>/dev/null || echo 0)
         if [ $((NOW - MTIME)) -lt "$HEARTBEAT_SECONDS" ]; then
-            SHOULD_WRITE=0
+            NEED_SYNC=0
         fi
     fi
 fi
 
-# Ignore stale readings emitted by other older/idle agy terminals
-if [ "$CONTENT_CHANGED" -eq 1 ] && [ -n "$OLD_JSON" ] && [ -n "$JQ_BIN" ]; then
-    IS_STALE=$("$JQ_BIN" -nr --argjson old "$OLD_JSON" --argjson new "$NEW_JSON" '
-        ($old.quota["gemini-weekly"] // {}) as $ow |
-        ($new.quota["gemini-weekly"] // {}) as $nw |
-        ($old.quota["gemini-5h"] // {}) as $o5 |
-        ($new.quota["gemini-5h"] // {}) as $n5 |
-        if ($ow.reset_time != null and $nw.reset_time != null
-            and ($ow.reset_time | startswith("1970-01-01") | not)
-            and ($nw.reset_time | startswith("1970-01-01") | not)
-            and $nw.reset_time < $ow.reset_time) then
-            1
-        elif ($ow.reset_time != null and $ow.reset_time == $nw.reset_time
-              and ($ow.remaining_fraction | type) == "number"
-              and ($nw.remaining_fraction | type) == "number"
-              and $nw.remaining_fraction > ($ow.remaining_fraction + 0.0005)) then
-            1
-        elif ($o5.reset_time != null and $n5.reset_time != null
-              and ($o5.reset_time | startswith("1970-01-01") | not)
-              and ($n5.reset_time | startswith("1970-01-01") | not)
-              and $n5.reset_time < $o5.reset_time) then
-            1
+LOCK_HELD=0
+cleanup_lock() {
+    if [ "$LOCK_HELD" -eq 1 ]; then
+        rmdir "$LOCK_DIR" 2>/dev/null || true
+        LOCK_HELD=0
+    fi
+}
+trap cleanup_lock EXIT INT TERM
+
+acquire_lock() {
+    [ -d "$CACHE_DIR" ] || mkdir -p "$CACHE_DIR" 2>/dev/null || return 1
+    _tries=0
+    while [ "$_tries" -lt 20 ]; do
+        if mkdir "$LOCK_DIR" 2>/dev/null; then
+            LOCK_HELD=1
+            return 0
+        fi
+        _lmtime=$(stat -f %m "$LOCK_DIR" 2>/dev/null || echo 0)
+        if [ "$_lmtime" -gt 0 ] && [ $((NOW - _lmtime)) -gt 15 ]; then
+            rmdir "$LOCK_DIR" 2>/dev/null || true
         else
-            0
-        end
-    ' 2>/dev/null || echo 0)
-    if [ "$IS_STALE" = "1" ]; then
-        SHOULD_WRITE=0
-        CONTENT_CHANGED=0
+            sleep 0.05
+        fi
+        _tries=$((_tries + 1))
+    done
+    return 1
+}
+
+if [ "$NEED_SYNC" -eq 1 ] && acquire_lock; then
+    SHOULD_WRITE=1
+    CONTENT_CHANGED=1
+    WEEKLY_CHANGED=1
+    OLD_JSON=""
+    if [ -r "$CACHE_FILE" ]; then
+        IFS= read -r OLD_JSON < "$CACHE_FILE" 2>/dev/null || OLD_JSON=""
+        if [ "$NEW_JSON" = "$OLD_JSON" ]; then
+            CONTENT_CHANGED=0
+            WEEKLY_CHANGED=0
+            MTIME=$(stat -f %m "$CACHE_FILE" 2>/dev/null || echo 0)
+            if [ $((NOW - MTIME)) -lt "$HEARTBEAT_SECONDS" ]; then
+                SHOULD_WRITE=0
+            fi
+        fi
     fi
-fi
 
-if [ "$SHOULD_WRITE" -eq 1 ]; then
-    mkdir -p "$CACHE_DIR" 2>/dev/null || true
-    TMP_FILE="${CACHE_FILE}.tmp.$$"
-    if printf '%s\n' "$NEW_JSON" > "$TMP_FILE" 2>/dev/null; then
-        mv -f "$TMP_FILE" "$CACHE_FILE" 2>/dev/null || rm -f "$TMP_FILE" 2>/dev/null
-    else
-        rm -f "$TMP_FILE" 2>/dev/null
+    # Ignore stale readings from older/idle agy terminals and transient phantom 100% placeholders,
+    # and only log weekly history when gemini-weekly crosses a 0.05% step or reset cycle boundary.
+    if [ "$CONTENT_CHANGED" -eq 1 ] && [ -n "$OLD_JSON" ] && [ -n "$JQ_BIN" ]; then
+        CHECK_RES=$("$JQ_BIN" -nr --argjson old "$OLD_JSON" --argjson new "$NEW_JSON" --argjson now "$NOW" '
+            def iso_ts:
+                if type == "string" and . != "" and (startswith("1970-01-01") | not) then
+                    (sub("(\\.[0-9]+)?(\\+00:00|Z)$"; "Z") | (try fromdateiso8601 catch null))
+                else null end;
+            ($old.quota["gemini-weekly"] // {}) as $ow |
+            ($new.quota["gemini-weekly"] // {}) as $nw |
+            ($old.quota["gemini-5h"] // {}) as $o5 |
+            ($new.quota["gemini-5h"] // {}) as $n5 |
+            ($ow.reset_time | iso_ts) as $ow_ts |
+            ($nw.reset_time | iso_ts) as $nw_ts |
+            ($o5.reset_time | iso_ts) as $o5_ts |
+            ($n5.reset_time | iso_ts) as $n5_ts |
+            (($n5.remaining_fraction | type) == "number" and ($n5.disabled != true)) as $has_new_5h |
+            (($o5.remaining_fraction | type) == "number" and ($o5.disabled != true)) as $has_old_5h |
+            (
+                if ($ow_ts != null and $ow_ts > ($now + 60)
+                    and ($ow.remaining_fraction | type) == "number" and $ow.remaining_fraction < 0.995
+                    and ($nw.remaining_fraction | type) == "number" and $nw.remaining_fraction >= 0.999
+                    and ($has_new_5h | not)) then
+                    # Transient uninitialized 100% placeholder missing gemini-5h mid-cycle
+                    1
+                elif ($ow_ts != null and $nw_ts != null and $ow_ts > $now and $nw_ts <= $now) then
+                    # Incoming weekly cycle is already expired while cached cycle is active
+                    1
+                elif ($ow_ts != null and $nw_ts != null and (($nw_ts - $ow_ts) | fabs) <= 60
+                      and ($ow.remaining_fraction | type) == "number"
+                      and ($nw.remaining_fraction | type) == "number"
+                      and $nw.remaining_fraction > $ow.remaining_fraction) then
+                    # Same weekly cycle cannot move upward (stale idle terminal)
+                    1
+                elif ($ow_ts != null and $nw_ts != null and (($nw_ts - $ow_ts) | fabs) <= 60
+                      and $o5_ts != null and $n5_ts != null and $o5_ts > $now and $n5_ts <= $now) then
+                    # Incoming 5h bucket is already expired while cached 5h bucket is active
+                    1
+                elif ($ow_ts != null and $nw_ts != null and (($nw_ts - $ow_ts) | fabs) <= 60
+                      and $o5_ts != null and $n5_ts != null
+                      and $o5_ts > $now and $o5_ts <= ($now + 21600)
+                      and $n5_ts < ($o5_ts - 60)
+                      and ($ow.remaining_fraction == $nw.remaining_fraction)) then
+                    # Older active 5h cycle from a stale idle terminal when weekly is unchanged
+                    1
+                elif ($ow_ts != null and $nw_ts != null and (($nw_ts - $ow_ts) | fabs) <= 60
+                      and $o5_ts != null and $n5_ts != null and (($n5_ts - $o5_ts) | fabs) <= 60
+                      and ($ow.remaining_fraction == $nw.remaining_fraction)
+                      and ($o5.remaining_fraction | type) == "number"
+                      and ($n5.remaining_fraction | type) == "number"
+                      and $n5.remaining_fraction > $o5.remaining_fraction) then
+                    # Same 5h bucket cannot move upward (stale idle terminal)
+                    1
+                elif ($has_old_5h and ($has_new_5h | not)
+                      and ($o5_ts == null or $o5_ts > $now)
+                      and $ow_ts != null and $nw_ts != null and (($nw_ts - $ow_ts) | fabs) <= 60
+                      and $ow.remaining_fraction == $nw.remaining_fraction) then
+                    # Avoid dropping still-valid 5h data when weekly is unchanged (allow expired 5h removal)
+                    1
+                else
+                    0
+                end
+            ) as $stale |
+            (
+                if $stale == 1 then 0
+                elif (($nw.remaining_fraction | type) != "number" or $nw.disabled == true) then 0
+                elif (($ow.remaining_fraction | type) != "number" or $ow.disabled == true) then 1
+                elif (($nw.remaining_fraction * 2000 | floor) != ($ow.remaining_fraction * 2000 | floor)) then 1
+                elif (($ow_ts == null) != ($nw_ts == null)) then 1
+                elif ($ow_ts != null and $nw_ts != null and (($nw_ts - $ow_ts) | fabs) > 60) then 1
+                else 0
+                end
+            ) as $wchg |
+            "\($stale) \($wchg)"
+        ' 2>/dev/null || echo "0 1")
+        IS_STALE=${CHECK_RES%% *}
+        WEEKLY_CHANGED=${CHECK_RES##* }
+        if [ "$IS_STALE" = "1" ]; then
+            SHOULD_WRITE=0
+            CONTENT_CHANGED=0
+            WEEKLY_CHANGED=0
+        fi
     fi
+
+    if [ "$SHOULD_WRITE" -eq 1 ]; then
+        TMP_FILE="${CACHE_FILE}.tmp.$$"
+        if printf '%s\n' "$NEW_JSON" > "$TMP_FILE" 2>/dev/null; then
+            mv -f "$TMP_FILE" "$CACHE_FILE" 2>/dev/null || rm -f "$TMP_FILE" 2>/dev/null
+        else
+            rm -f "$TMP_FILE" 2>/dev/null
+        fi
+    fi
+
+    if [ "$WEEKLY_CHANGED" = "1" ] && [ "$NOW" -gt 0 ]; then
+        printf '{"ts":%s,%s\n' "$NOW" "${NEW_JSON#\{}" >> "$HISTORY_FILE" 2>/dev/null || true
+        HIST_SIZE=$(stat -f %z "$HISTORY_FILE" 2>/dev/null || echo 0)
+        if [ "$HIST_SIZE" -gt "$MAX_HISTORY_BYTES" ]; then
+            HIST_TMP="${HISTORY_FILE}.tmp.$$"
+            if tail -n "$TRIM_HISTORY_LINES" "$HISTORY_FILE" > "$HIST_TMP" 2>/dev/null; then
+                mv -f "$HIST_TMP" "$HISTORY_FILE" 2>/dev/null || rm -f "$HIST_TMP" 2>/dev/null
+            else
+                rm -f "$HIST_TMP" 2>/dev/null
+            fi
+        fi
+    fi
+
+    cleanup_lock
 fi
 
-if [ "$CONTENT_CHANGED" -eq 1 ] && [ "$NOW" -gt 0 ]; then
-    mkdir -p "$CACHE_DIR" 2>/dev/null || true
-    printf '{"ts":%s,%s\n' "$NOW" "${NEW_JSON#\{}" >> "$HISTORY_FILE" 2>/dev/null || true
-fi
+# 2) Render compact quota line inside agy TUI (zero extra subshell forks)
+ESC=$(printf '\033')
+R="${ESC}[0m"
+DIM="${ESC}[90m"
+GREEN="${ESC}[92m"
+YELLOW="${ESC}[93m"
+RED="${ESC}[91m"
 
-# 2) Render compact quota line inside agy TUI
-IFS='	' read -r G5P G5S GWP GWS P5P P5S PWP PWS MODEL <<EOF
-$META_LINE
-EOF
-
-R=$(printf '\033[0m')
-DIM=$(printf '\033[90m')
-GREEN=$(printf '\033[92m')
-YELLOW=$(printf '\033[93m')
-RED=$(printf '\033[91m')
-
-pct_color() {
+set_pct_color() {
     if [ "$1" -ge 50 ]; then
-        printf '%s' "$GREEN"
+        _COL="$GREEN"
     elif [ "$1" -ge 20 ]; then
-        printf '%s' "$YELLOW"
+        _COL="$YELLOW"
     else
-        printf '%s' "$RED"
+        _COL="$RED"
     fi
 }
 
-fmt_dur() {
-    sec="$1"
-    if [ "$sec" -ge 86400 ]; then
-        d=$((sec / 86400))
-        h=$(((sec % 86400) / 3600))
-        if [ "$h" -gt 0 ]; then printf '%dd%dh' "$d" "$h"; else printf '%dd' "$d"; fi
-    elif [ "$sec" -ge 3600 ]; then
-        h=$((sec / 3600))
-        m=$(((sec % 3600) / 60))
-        if [ "$m" -gt 0 ]; then printf '%dh%dm' "$h" "$m"; else printf '%dh' "$h"; fi
-    elif [ "$sec" -ge 60 ]; then
-        m=$((sec / 60))
-        printf '%dm' "$m"
-    elif [ "$sec" -gt 0 ]; then
-        printf '<1m'
-    fi
-}
-
-fmt_item() {
-    label="$1"
-    pct="$2"
-    sec="$3"
-    [ "$pct" -ge 0 ] || return 1
-    col=$(pct_color "$pct")
-    dur=$(fmt_dur "$sec")
-    if [ -n "$dur" ]; then
-        printf '%s%s %s%d%%%s %s(%s)%s' "$DIM" "$label" "$col" "$pct" "$R" "$DIM" "$dur" "$R"
+set_fmt_dur() {
+    _sec="$1"
+    if [ "$_sec" -ge 86400 ]; then
+        _d=$((_sec / 86400))
+        _h=$(((_sec % 86400) / 3600))
+        if [ "$_h" -gt 0 ]; then _DUR="${_d}d${_h}h"; else _DUR="${_d}d"; fi
+    elif [ "$_sec" -ge 3600 ]; then
+        _h=$((_sec / 3600))
+        _m=$(((_sec % 3600) / 60))
+        if [ "$_m" -gt 0 ]; then _DUR="${_h}h${_m}m"; else _DUR="${_h}h"; fi
+    elif [ "$_sec" -ge 60 ]; then
+        _DUR="$((_sec / 60))m"
+    elif [ "$_sec" -gt 0 ]; then
+        _DUR="<1m"
     else
-        printf '%s%s %s%d%%%s' "$DIM" "$label" "$col" "$pct" "$R"
+        _DUR=""
     fi
 }
 
-format_group() {
-    prefix="$1"
-    p5="$2"
-    s5="$3"
-    pw="$4"
-    sw="$5"
-    part5=""
-    partw=""
-    if [ "$p5" -ge 0 ]; then part5=$(fmt_item "5h" "$p5" "$s5"); fi
-    if [ "$pw" -ge 0 ]; then partw=$(fmt_item "7d" "$pw" "$sw"); fi
-    if [ -n "$part5" ] && [ -n "$partw" ]; then
-        printf '%s%s%s %s %s·%s %s' "$DIM" "$prefix" "$R" "$part5" "$DIM" "$R" "$partw"
-    elif [ -n "$part5" ]; then
-        printf '%s%s%s %s' "$DIM" "$prefix" "$R" "$part5"
-    elif [ -n "$partw" ]; then
-        printf '%s%s%s %s' "$DIM" "$prefix" "$R" "$partw"
+set_fmt_item() {
+    _ITEM=""
+    [ "$2" -ge 0 ] || return 1
+    set_pct_color "$2"
+    set_fmt_dur "$3"
+    if [ -n "$_DUR" ]; then
+        _ITEM="${DIM}$1 ${_COL}$2%${R} ${DIM}(${_DUR})${R}"
+    else
+        _ITEM="${DIM}$1 ${_COL}$2%${R}"
+    fi
+}
+
+set_format_group() {
+    _GRP=""
+    _p5=""
+    _pw=""
+    if [ "$2" -ge 0 ]; then
+        set_fmt_item "5h" "$2" "$3"
+        _p5="$_ITEM"
+    fi
+    if [ "$4" -ge 0 ]; then
+        set_fmt_item "7d" "$4" "$5"
+        _pw="$_ITEM"
+    fi
+    if [ -n "$_p5" ] && [ -n "$_pw" ]; then
+        _GRP="${DIM}$1${R} ${_p5} ${DIM}·${R} ${_pw}"
+    elif [ -n "$_p5" ]; then
+        _GRP="${DIM}$1${R} ${_p5}"
+    elif [ -n "$_pw" ]; then
+        _GRP="${DIM}$1${R} ${_pw}"
     fi
 }
 
 OUT=""
-GEM=$(format_group "Gemini" "${G5P:--1}" "${G5S:-0}" "${GWP:--1}" "${GWS:-0}")
-if [ -n "$GEM" ]; then
-    OUT="$GEM"
+set_format_group "Gemini" "${G5P:--1}" "${G5S:-0}" "${GWP:--1}" "${GWS:-0}"
+if [ -n "$_GRP" ]; then
+    OUT="$_GRP"
 fi
 
 SHOW_3P=0
@@ -278,12 +403,12 @@ if [ "${P5P:--1}" -ge 0 ] && [ "${P5P:--1}" -lt 100 ]; then SHOW_3P=1; fi
 if [ "${PWP:--1}" -ge 0 ] && [ "${PWP:--1}" -lt 100 ]; then SHOW_3P=1; fi
 
 if [ "$SHOW_3P" -eq 1 ]; then
-    TP=$(format_group "3P" "${P5P:--1}" "${P5S:-0}" "${PWP:--1}" "${PWS:-0}")
-    if [ -n "$TP" ]; then
+    set_format_group "3P" "${P5P:--1}" "${P5S:-0}" "${PWP:--1}" "${PWS:-0}"
+    if [ -n "$_GRP" ]; then
         if [ -n "$OUT" ]; then
-            OUT="${OUT} ${DIM}|${R} ${TP}"
+            OUT="${OUT} ${DIM}|${R} ${_GRP}"
         else
-            OUT="$TP"
+            OUT="$_GRP"
         fi
     fi
 fi
