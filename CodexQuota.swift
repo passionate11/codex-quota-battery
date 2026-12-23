@@ -87,6 +87,9 @@ enum QuotaCLI {
 }
 
 enum CodexQuota {
+    private static let homeLock = NSLock()
+    private static var preferredCodexHome: String?
+
     private struct Limits: Decodable {
         let primary: QuotaWindow?
         let secondary: QuotaWindow?
@@ -103,11 +106,64 @@ enum CodexQuota {
         let result: Result?
     }
 
+    private struct AttemptResult {
+        let reading: QuotaReading?
+        let reportedCodexHome: String?
+    }
+
     static func read() throws -> QuotaReading {
+        let executable = try QuotaCLI.executable(named: "codex")
+        let explicitHome = ProcessInfo.processInfo.environment["CODEX_HOME"]
+        let defaultCodexHome = QuotaCLI.home.appendingPathComponent(".codex").standardizedFileURL.path
+
+        var attemptedDefaultHome = false
+        if explicitHome == nil, let cachedHome = getPreferredCodexHome() {
+            attemptedDefaultHome = (cachedHome == defaultCodexHome)
+            let cachedAttempt = try readOnce(executable: executable, codexHomeOverride: cachedHome)
+            if let reading = cachedAttempt.reading {
+                return reading
+            }
+            setPreferredCodexHome(nil)
+        }
+
+        let primary = try readOnce(executable: executable, codexHomeOverride: nil)
+        if let reading = primary.reading {
+            return reading
+        }
+
+        // If a local wrapper redirected CODEX_HOME away from ~/.codex (e.g. an API profile whose
+        // ChatGPT token expired), fall back once to the standard ~/.codex home when present.
+        if explicitHome == nil, !attemptedDefaultHome, FileManager.default.fileExists(atPath: defaultCodexHome) {
+            let reportedPath = primary.reportedCodexHome.map { URL(fileURLWithPath: $0).standardizedFileURL.path }
+            if reportedPath != defaultCodexHome {
+                let fallback = try readOnce(executable: executable, codexHomeOverride: defaultCodexHome)
+                if let reading = fallback.reading {
+                    setPreferredCodexHome(defaultCodexHome)
+                    return reading
+                }
+            }
+        }
+
+        throw QuotaError.unavailable
+    }
+
+    private static func getPreferredCodexHome() -> String? {
+        homeLock.lock()
+        defer { homeLock.unlock() }
+        return preferredCodexHome
+    }
+
+    private static func setPreferredCodexHome(_ value: String?) {
+        homeLock.lock()
+        preferredCodexHome = value
+        homeLock.unlock()
+    }
+
+    private static func readOnce(executable: URL, codexHomeOverride: String?) throws -> AttemptResult {
         let server = Process()
         let input = Pipe()
         let output = Pipe()
-        server.executableURL = try QuotaCLI.executable(named: "codex")
+        server.executableURL = executable
         server.arguments = ["app-server"]
         server.currentDirectoryURL = QuotaCLI.home
         server.standardInput = input
@@ -117,6 +173,9 @@ enum CodexQuota {
                            "CODEX_AUTH_MODE": "chatgpt"]
         for key in ["USER", "LOGNAME", "TMPDIR", "CODEX_HOME"] {
             environment[key] = ProcessInfo.processInfo.environment[key]
+        }
+        if let codexHomeOverride {
+            environment["CODEX_HOME"] = codexHomeOverride
         }
         server.environment = environment
 
@@ -134,25 +193,33 @@ enum CodexQuota {
         }
 
         let connection = RPCConnection(writer: writer, reader: reader)
-        try connection.send(["id": 0, "method": "initialize", "params": [
-            "clientInfo": ["name": "codex_quota_battery", "version": "1.0.0"]
-        ]])
-        let initialization = try connection.response(id: 0)
-        guard let handshake = try JSONSerialization.jsonObject(with: initialization) as? [String: Any],
-              handshake["result"] is [String: Any] else {
-            throw QuotaError.unavailable
-        }
-        try connection.send(["method": "initialized", "params": [String: String]()])
-        try connection.send(["id": 1, "method": "account/rateLimits/read", "params": [String: String]()])
+        var reportedCodexHome: String?
+        do {
+            try connection.send(["id": 0, "method": "initialize", "params": [
+                "clientInfo": ["name": "codex_quota_battery", "version": "1.0.0"]
+            ]])
+            let initialization = try connection.response(id: 0)
+            guard let handshake = try JSONSerialization.jsonObject(with: initialization) as? [String: Any],
+                  let initResult = handshake["result"] as? [String: Any] else {
+                return AttemptResult(reading: nil, reportedCodexHome: nil)
+            }
+            reportedCodexHome = initResult["codexHome"] as? String
+            try connection.send(["method": "initialized", "params": [String: String]()])
+            try connection.send(["id": 1, "method": "account/rateLimits/read", "params": [String: String]()])
 
-        let data = try connection.response(id: 1)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .secondsSince1970
-        let result = try decoder.decode(Response.self, from: data).result
-        let codex = result?.rateLimitsByLimitId?["codex"]?.windows ?? []
-        let windows = codex.isEmpty ? result?.rateLimits?.windows ?? [] : codex
-        guard !windows.isEmpty else { throw QuotaError.unavailable }
-        return QuotaReading(windows: windows)
+            let data = try connection.response(id: 1)
+            let decoder = JSONDecoder()
+            decoder.dateDecodingStrategy = .secondsSince1970
+            let result = try decoder.decode(Response.self, from: data).result
+            let codex = result?.rateLimitsByLimitId?["codex"]?.windows ?? []
+            let windows = codex.isEmpty ? result?.rateLimits?.windows ?? [] : codex
+            guard !windows.isEmpty else {
+                return AttemptResult(reading: nil, reportedCodexHome: reportedCodexHome)
+            }
+            return AttemptResult(reading: QuotaReading(windows: windows), reportedCodexHome: reportedCodexHome)
+        } catch {
+            return AttemptResult(reading: nil, reportedCodexHome: reportedCodexHome)
+        }
     }
 }
 

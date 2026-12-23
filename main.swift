@@ -72,16 +72,16 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var lastTooltip: String?
     private var isCodexEnabled = false
     private var trendRange: WeeklyTrendRange = .week
-    private static let codexStatusFont = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+    private static let codexStatusFont = NSFont.monospacedDigitSystemFont(ofSize: 9.7, weight: .semibold)
     private static let geminiStatusFont = NSFont.monospacedDigitSystemFont(ofSize: 9.7, weight: .semibold)
-    private static let geminiTagFont = NSFont.monospacedDigitSystemFont(ofSize: 7.5, weight: .semibold)
+    private static let geminiTagFont = NSFont.monospacedDigitSystemFont(ofSize: 9.7, weight: .medium)
     private static let fiveHourTag = NSAttributedString(string: "5h", attributes: [
         .font: geminiTagFont,
-        .foregroundColor: NSColor.black.withAlphaComponent(0.58)
+        .foregroundColor: NSColor.black.withAlphaComponent(0.55)
     ])
     private static let weeklyTag = NSAttributedString(string: "7d", attributes: [
         .font: geminiTagFont,
-        .foregroundColor: NSColor.black.withAlphaComponent(0.58)
+        .foregroundColor: NSColor.black.withAlphaComponent(0.55)
     ])
     private static let todayTimeFmt: DateFormatter = {
         let f = DateFormatter(); f.dateFormat = "HH:mm"; return f
@@ -504,7 +504,7 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let iconGap: CGFloat = 5
         let tagGap: CGFloat = 2.5
         let groupGap: CGFloat = 10
-        let codexIconWidth: CGFloat = 15
+        let codexIconWidth: CGFloat = 14
         let antigravityWidth: CGFloat = 16
 
         let codexReading = showCodex ? reading(codex, font: codexStatusFont) : nil
@@ -517,12 +517,12 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         let image = NSImage(size: NSSize(width: geminiRight + inset, height: 22), flipped: false) { _ in
             if let codexReading, let codexRight {
-                BrandIcons.drawCodex(in: NSRect(x: inset, y: 3.5, width: codexIconWidth, height: 15), color: .black)
-                drawReading(codexReading, right: codexRight, centerY: 11)
+                BrandIcons.drawCodex(in: NSRect(x: inset, y: 4, width: codexIconWidth, height: codexIconWidth), color: .black)
+                drawCapCenteredRight(codexReading, font: codexStatusFont, right: codexRight, capCenterY: 11)
             }
             BrandIcons.drawAntigravity(in: NSRect(x: antigravityX, y: 4, width: antigravityWidth, height: 14), color: .black)
-            drawTaggedReading(tag: fiveHourTag, reading: fiveHourReading, tagX: tagX, right: geminiRight, centerY: 16.5)
-            drawTaggedReading(tag: weeklyTag, reading: weeklyReading, tagX: tagX, right: geminiRight, centerY: 5.5)
+            drawTaggedReading(tag: fiveHourTag, reading: fiveHourReading, tagX: tagX, right: geminiRight, capCenterY: 16.2)
+            drawTaggedReading(tag: weeklyTag, reading: weeklyReading, tagX: tagX, right: geminiRight, capCenterY: 5.8)
             return true
         }
         image.isTemplate = true
@@ -536,20 +536,22 @@ final class QuotaBattery: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         ])
     }
 
-    private static func drawReading(_ reading: NSAttributedString, right: CGFloat, centerY: CGFloat) {
-        let bounds = reading.size()
-        reading.draw(at: NSPoint(x: right - bounds.width, y: centerY - bounds.height / 2))
+    private static func drawCapCentered(_ text: NSAttributedString, font: NSFont, x: CGFloat, capCenterY: CGFloat) {
+        let size = text.size()
+        // In unflipped coordinates, draw(at: y) places the baseline at y + size.height - font.ascender.
+        let baselineOffset = size.height - font.ascender
+        let y = capCenterY - font.capHeight / 2 - baselineOffset
+        text.draw(at: NSPoint(x: x, y: y))
+    }
+
+    private static func drawCapCenteredRight(_ text: NSAttributedString, font: NSFont, right: CGFloat, capCenterY: CGFloat) {
+        drawCapCentered(text, font: font, x: right - text.size().width, capCenterY: capCenterY)
     }
 
     private static func drawTaggedReading(tag: NSAttributedString, reading: NSAttributedString,
-                                          tagX: CGFloat, right: CGFloat, centerY: CGFloat) {
-        let readingSize = reading.size()
-        let readingY = centerY - readingSize.height / 2
-        // Align micro-tag baseline with the percentage baseline for clean typographic rhythm
-        let baselineY = readingY - geminiStatusFont.descender
-        let tagY = baselineY + geminiTagFont.descender
-        tag.draw(at: NSPoint(x: tagX, y: tagY))
-        reading.draw(at: NSPoint(x: right - readingSize.width, y: readingY))
+                                          tagX: CGFloat, right: CGFloat, capCenterY: CGFloat) {
+        drawCapCentered(tag, font: geminiTagFont, x: tagX, capCenterY: capCenterY)
+        drawCapCenteredRight(reading, font: geminiStatusFont, right: right, capCenterY: capCenterY)
     }
 }
 
